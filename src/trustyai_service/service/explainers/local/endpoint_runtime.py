@@ -179,6 +179,7 @@ def log_failure(  # noqa: PLR0913
         "latency_seconds": time.monotonic() - started,
         "provider_latency": observability.provider_latency,
         "inference_batch_count": observability.inference_batch_count,
+        "metadata_source": observability.metadata_source,
     }
     if extra:
         fields.update(extra)
