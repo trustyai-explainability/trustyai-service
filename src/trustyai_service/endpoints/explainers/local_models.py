@@ -4,6 +4,9 @@ from urllib.parse import urlsplit
 
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, field_validator
 
+from trustyai_service.service.explainers.local.model_provider import (
+    NUMERIC_TENSOR_DATATYPES,
+)
 from trustyai_service.service.explainers.local.types import TaskType
 
 _CONTROL_CHAR_LIMIT = 32
@@ -27,8 +30,18 @@ class LocalExplanationModelConfig(BaseModel):
     model_name: str = Field(max_length=255)
     model_version: str | None = Field(default=None, max_length=255)
     task: TaskType
+    input_datatype: str = "FP64"
     input_name: str | None = Field(default=None, max_length=255)
     output_name: str | None = Field(default=None, max_length=255)
+
+    @field_validator("input_datatype")
+    @classmethod
+    def validate_input_datatype(cls, value: str) -> str:
+        """Restrict the request-supplied datatype to numeric tensors."""
+        if value not in NUMERIC_TENSOR_DATATYPES:
+            msg = "input_datatype must be a supported numeric tensor datatype"
+            raise ValueError(msg)
+        return value
 
     @field_validator("model_name", "model_version", "input_name", "output_name")
     @classmethod
