@@ -1,0 +1,22 @@
+# Codecov configuration. The report is produced by pytest-cov in the `test` job
+# of .github/workflows/python-tests.yaml (both matrix interpreters upload; the
+# default-branch report is the union of the accepted uploads).
+coverage:
+  precision: 2
+  round: down
+  range: "80...100"
+  status:
+    project:
+      default:
+        target: auto
+        threshold: 1%
+    patch:
+      default:
+        target: auto
+        threshold: 5%
+
+# Generated code: protobuf stubs come from protoc, _version.py from hatch-vcs.
+# Neither is hand-written, so neither belongs in the coverage percentage.
+ignore:
+  - "src/trustyai_service/proto/**"
+  - "src/trustyai_service/_version.py"
