@@ -14,14 +14,14 @@ from trustyai_service.service.config import feature_flags
         ("shadow", "shadow"),
         ("index", "index"),
         ("  INDEX  ", "index"),
-        ("nonsense", "scan"),
-        (None, "scan"),
+        ("nonsense", "index"),
+        (None, "index"),
     ],
 )
 def test_index_mode_parsing(
     monkeypatch: pytest.MonkeyPatch, env_value: str | None, expected: str
 ) -> None:
-    """Only documented modes are accepted; anything else falls back to scan."""
+    """Only documented modes are accepted; anything else falls back to the default."""
     if env_value is None:
         monkeypatch.delenv(feature_flags.EXPLAINER_INDEX_ENV, raising=False)
     else:
