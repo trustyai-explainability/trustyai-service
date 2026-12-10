@@ -1,0 +1,68 @@
+name: Explainability Performance
+
+# Regression gate for the local explainer request path.
+#
+# Scope note: this workflow is deliberately path-filtered so it cannot become a
+# red required check on unrelated PRs while the storage work lands. Once the
+# index path is the default read path, drop the `paths:` filter and make the job
+# a required check.
+#
+# Thresholds and the measurement contract live in tests/perf/test_explainability_perf.py.
+
+on:
+  pull_request:
+    branches: [main, "perf/**", "codex/**"]
+    paths:
+      - "tests/perf/**"
+      - "src/trustyai_service/service/data/**"
+      - "src/trustyai_service/endpoints/explainers/**"
+      - "src/trustyai_service/service/explainers/**"
+      - ".github/workflows/explainability-perf.yaml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  perf:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Measure the read path this job is meant to protect, not the host default.
+    # GATE_MAX_FIXED_COST_MS is looser than the laptop value on purpose: shared
+    # runners vary, and row independence (A1) is the assertion that catches
+    # real regressions.
+    env:
+      TRUSTYAI_EXPLAINER_INDEX: index
+      GATE_MAX_FIXED_COST_MS: "50"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Install dependencies
+        run: uv sync --all-groups --extra lime
+
+      # Serial on purpose: the gate measures latency distribution, so xdist
+      # parallelism from the repo-wide addopts must be disabled.
+      - name: Run explainability performance gate
+        run: uv run pytest tests/perf -o addopts="" -p no:cacheprovider -q --basetemp=/tmp/gate
+
+      # No artifact action: keeping to actions already pinned in this repository
+      # avoids introducing an unverified action reference.
+      - name: Show service log on failure
+        if: failure()
+        run: |
+          find /tmp/gate -name service.log -print -exec tail -n 200 {} +
