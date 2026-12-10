@@ -89,6 +89,20 @@ class StorageInterface(ABC):
         del model_id, exclude_row, count
         raise NotImplementedError
 
+    async def explanation_rows(
+        self,
+        model_id: str,
+        prediction_id: str,
+        background_size: int,
+    ) -> tuple[np.ndarray, np.ndarray, list[str]] | None:
+        """Load one explanation's instance, background and feature names.
+
+        Backends without an explanation index raise NotImplementedError so the
+        caller can fall back to scanning.
+        """
+        del model_id, prediction_id, background_size
+        raise NotImplementedError
+
     @abstractmethod
     async def read_data(
         self, dataset_name: str, start_row: int | None = None, n_rows: int | None = None

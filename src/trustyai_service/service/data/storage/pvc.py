@@ -103,6 +103,10 @@ def _synthetic_from_row(row: object) -> bool:
     return is_synthetic_tag(values[METADATA_TAGS_COL])
 
 
+class _IndexStaleError(Exception):
+    """Raised internally when the explainer index disagrees with the stored rows."""
+
+
 class MissingH5PYDataError(Exception):
     """Raised when a dataset that does not exist is accessed."""
 
@@ -669,6 +673,119 @@ class PVCStorage(StorageInterface):
         async with self.get_lock(input_dataset):
             with H5PYContext(self, input_dataset, "r") as db:
                 return pvc_index.organic_tail(db, exclude_row, count)
+
+    async def explanation_rows(
+        self,
+        model_id: str,
+        prediction_id: str,
+        background_size: int,
+    ) -> tuple[np.ndarray, np.ndarray, list[str]] | None:
+        """Load instance, background and feature names in a single file open.
+
+        Raises:
+            _IndexStaleError: internally, when the index disagrees with the data;
+                the caller rebuilds once and retries.
+
+        """
+        input_dataset = model_id + INPUT_SUFFIX
+        allocated = self.allocate_valid_dataset_name(input_dataset)
+        try:
+            await self.dataset_rows(input_dataset)
+        except MissingH5PYDataError:
+            return None
+        for attempt in range(2):
+            try:
+                return await self._explanation_rows_once(
+                    input_dataset,
+                    allocated,
+                    prediction_id,
+                    background_size,
+                )
+            except _IndexStaleError:
+                if attempt:
+                    logger.warning(
+                        "explainer index still disagrees with data for model=%s; "
+                        "falling back to scan",
+                        model_id,
+                    )
+                    return None
+                # Derived state: rebuild rather than trust a lagging index.
+                await self.rebuild_explainer_index(model_id)
+        return None
+
+    async def _explanation_rows_once(
+        self,
+        input_dataset: str,
+        allocated: str,
+        prediction_id: str,
+        background_size: int,
+    ) -> tuple[np.ndarray, np.ndarray, list[str]] | None:
+        """Read one explanation, preferring the write-capable open for sorting."""
+        async with self.get_lock(input_dataset):
+            try:
+                with H5PYContext(self, input_dataset, "a") as db:
+                    return self._explanation_rows_locked(
+                        db, allocated, prediction_id, background_size
+                    )
+            except OSError:
+                # Read-only mount: no lazy sort, fall back to a linear scan.
+                with H5PYContext(self, input_dataset, "r") as db:
+                    return self._explanation_rows_locked(
+                        db,
+                        allocated,
+                        prediction_id,
+                        background_size,
+                        read_only=True,
+                    )
+
+    def _explanation_rows_locked(
+        self,
+        db: h5py.File,
+        allocated: str,
+        prediction_id: str,
+        background_size: int,
+        *,
+        read_only: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, list[str]] | None:
+        """Read one explanation's rows from an already-open file."""
+        if allocated not in db:
+            return None
+        # Read the count from this open, not from a value sampled before the lock:
+        # a concurrent append must not make a stale index look current.
+        if pvc_index.read_stats(db).indexed_rows != int(db[allocated].shape[0]):
+            raise _IndexStaleError
+        target_row = (
+            pvc_index.scan_lookup(db, prediction_id)
+            if read_only
+            else pvc_index.lookup(db, prediction_id)
+        )
+        if target_row is None:
+            return None
+        background_rows = pvc_index.organic_tail(db, target_row, background_size)
+        if not background_rows:
+            # Match the scanning path, which rejects an explanation with no
+            # organic background. Returning None lets the loader scan and raise
+            # its typed data error instead of silently serving an empty background.
+            return None
+        dataset = db[allocated]
+        # One gather: h5py needs increasing indices, so reorder in memory.
+        wanted = [target_row, *background_rows]
+        unique = sorted(set(wanted))
+        block = dataset[unique]
+        position = {row: index for index, row in enumerate(unique)}
+        instance = block[position[target_row]].reshape(1, -1)
+        background = (
+            np.stack([block[position[row]] for row in background_rows])
+            if background_rows
+            else np.empty((0, instance.shape[1]))
+        )
+        attrs = dataset.attrs
+        names = (
+            attrs[COLUMN_ALIAS_ATTRIBUTE]
+            if COLUMN_ALIAS_ATTRIBUTE in attrs
+            else attrs[COLUMN_NAMES_ATTRIBUTE]
+        )
+        return instance, background, [_decode_text(name) for name in names]
 
     async def read_rows(self, dataset_name: str, rows: list[int]) -> np.ndarray:
         """Read specific row indices from a dataset, preserving their order."""
