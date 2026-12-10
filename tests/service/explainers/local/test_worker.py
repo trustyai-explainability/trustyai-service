@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 
 import pytest
 
 from trustyai_service.service.explainers.local import worker as worker_module
+from trustyai_service.service.explainers.local.error_mapping import (
+    LocalWorkerCapacityError,
+)
 from trustyai_service.service.explainers.local.worker import run_local_worker
 
 
@@ -18,23 +22,20 @@ async def test_worker_runs_sync_function_in_a_thread() -> None:
 
 
 @pytest.mark.asyncio
-async def test_timed_out_worker_holds_bounded_capacity_until_thread_finishes(
+async def test_timed_out_worker_holds_capacity_until_thread_finishes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Reject new work while a timed-out thread still consumes its slot."""
-    monkeypatch.setattr(
-        worker_module,
-        "_WORKER_SLOTS",
-        threading.BoundedSemaphore(1),
-        raising=False,
-    )
+    """A timed-out thread keeps its slot, so later work waits for it."""
+    monkeypatch.setattr(worker_module, "CAPACITY", 1)
+    monkeypatch.setattr(worker_module, "QUEUE_DEPTH", 2)
+    worker_module.reset_admission_state()
     started = threading.Event()
     release = threading.Event()
     finished = threading.Event()
 
     def work() -> str:
         started.set()
-        release.wait(timeout=1)
+        release.wait(timeout=2)
         finished.set()
         return "done"
 
@@ -43,13 +44,14 @@ async def test_timed_out_worker_holds_bounded_capacity_until_thread_finishes(
     with pytest.raises(TimeoutError):
         await first
 
-    with pytest.raises(RuntimeError, match="capacity"):
-        await run_local_worker(lambda: 42, 1.0)
+    second = asyncio.create_task(run_local_worker(lambda: 42, 5.0))
+    await asyncio.sleep(0.1)
+    # The zombie thread still owns the only slot, so the queued call cannot run.
+    assert not second.done(), "admission slot was released before the thread exited"
 
     release.set()
-    assert await asyncio.to_thread(finished.wait, 1.0)
-    await asyncio.sleep(0)
-    assert await run_local_worker(lambda: 42, 1.0) == 42
+    assert await asyncio.to_thread(finished.wait, 2.0)
+    assert await second == 42
 
 
 @pytest.mark.asyncio
@@ -106,3 +108,115 @@ async def test_worker_cancellation_does_not_cancel_thread_or_close_provider() ->
 
     release.set()
     assert await asyncio.to_thread(cleanup.wait, 1.0)
+
+
+@pytest.mark.asyncio
+async def test_queue_absorbs_a_burst_instead_of_rejecting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second caller waits for a slot rather than failing on arrival."""
+    monkeypatch.setattr(worker_module, "CAPACITY", 1)
+    monkeypatch.setattr(worker_module, "QUEUE_DEPTH", 4)
+    worker_module.reset_admission_state()
+
+    release = threading.Event()
+    order: list[str] = []
+
+    def slow() -> str:
+        release.set()
+        order.append("slow")
+        return "slow"
+
+    def fast() -> str:
+        order.append("fast")
+        return "fast"
+
+    first = asyncio.create_task(run_local_worker(slow, 2.0))
+    await asyncio.to_thread(release.wait, 1.0)
+    second = asyncio.create_task(run_local_worker(fast, 2.0))
+    await asyncio.sleep(0.05)
+    assert await first == "slow"
+    assert await second == "fast"
+    assert order == ["slow", "fast"]
+
+
+@pytest.mark.asyncio
+async def test_rejects_only_when_the_queue_is_full(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With one slot and no queue room, the second caller is rejected."""
+    monkeypatch.setattr(worker_module, "CAPACITY", 1)
+    monkeypatch.setattr(worker_module, "QUEUE_DEPTH", 1)
+    worker_module.reset_admission_state()
+
+    release = threading.Event()
+    started = threading.Event()
+
+    def holder() -> str:
+        started.set()
+        release.wait(timeout=2)
+        return "held"
+
+    first = asyncio.create_task(run_local_worker(holder, 3.0))
+    assert await asyncio.to_thread(started.wait, 1.0)
+    waiter = asyncio.create_task(run_local_worker(lambda: "second", 3.0))
+    await asyncio.sleep(0.05)
+    with pytest.raises(LocalWorkerCapacityError):
+        await run_local_worker(lambda: "third", 3.0)
+    release.set()
+    assert await first == "held"
+    assert await waiter == "second"
+
+
+def test_capacity_defaults_to_a_cpu_derived_value() -> None:
+    """Default capacity is bounded, positive and CPU derived."""
+    assert 1 <= worker_module._default_capacity() <= worker_module._MAX_CAPACITY
+
+
+@pytest.mark.asyncio
+async def test_admission_wait_counts_toward_the_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Queue wait and work share one budget, rather than each getting the full one."""
+    monkeypatch.setattr(worker_module, "CAPACITY", 1)
+    monkeypatch.setattr(worker_module, "QUEUE_DEPTH", 2)
+    monkeypatch.setattr(worker_module, "ADMISSION_TIMEOUT", 5.0)
+    worker_module.reset_admission_state()
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def holder() -> str:
+        entered.set()
+        release.wait(timeout=2)
+        return "held"
+
+    first = asyncio.create_task(run_local_worker(holder, 1.0))
+    assert await asyncio.to_thread(entered.wait, 1.0)
+
+    async def release_soon() -> None:
+        await asyncio.sleep(0.05)
+        release.set()
+
+    releaser = asyncio.create_task(release_soon())
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        await run_local_worker(lambda: time.sleep(0.3) or "second", 0.25)
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 0.4, "admission wait was not subtracted from the work budget"
+    assert await first == "held"
+    await releaser
+
+
+def test_cpu_count_falls_back_when_affinity_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Affinity failures must not break capacity derivation."""
+
+    def fail(_pid: int) -> set[int]:
+        raise OSError
+
+    monkeypatch.setattr(worker_module.os, "sched_getaffinity", fail, raising=False)
+    monkeypatch.setattr(worker_module.os, "cpu_count", lambda: 3)
+    assert worker_module._cpu_count() == 3
