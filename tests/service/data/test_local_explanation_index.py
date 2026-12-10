@@ -119,11 +119,18 @@ def test_index_path_raises_for_unknown_prediction(
         _load(storage, "does-not-exist")
 
 
-def test_scan_mode_is_still_the_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The read path stays on scanning unless the flag says otherwise."""
-    monkeypatch.delenv("TRUSTYAI_EXPLAINER_INDEX", raising=False)
+def test_scan_mode_remains_reachable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Scan stays available as a fallback via the environment variable."""
+    monkeypatch.setenv("TRUSTYAI_EXPLAINER_INDEX", "scan")
 
     assert feature_flags._index_mode() == "scan"
+
+
+def test_index_is_the_default_read_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The read path uses the index by default; scan stays available as a fallback."""
+    monkeypatch.delenv("TRUSTYAI_EXPLAINER_INDEX", raising=False)
+
+    assert feature_flags._index_mode() == "index"
 
 
 def test_backend_without_index_falls_back_to_scan(
