@@ -119,9 +119,9 @@ def test_index_path_raises_for_unknown_prediction(
         _load(storage, "does-not-exist")
 
 
-def test_scan_mode_is_still_the_default() -> None:
-    """The read path stays on scanning unless the flag says otherwise."""
-    assert feature_flags.EXPLAINER_INDEX_MODE == "scan"
+def test_index_is_the_default_read_path() -> None:
+    """The read path uses the index by default; scan stays available as a fallback."""
+    assert feature_flags.EXPLAINER_INDEX_MODE == "index"
 
 
 def test_backend_without_index_falls_back_to_scan(

@@ -468,10 +468,13 @@ async def _load_from_index(
     Returns None when the backend does not implement the capability, so the caller
     can fall back to scanning.
     """
+    explanation_rows = getattr(storage, "explanation_rows", None)
+    if explanation_rows is None:
+        # Duck-typed test doubles and older third-party backends may predate the
+        # capability; treat them as scan-only rather than raising AttributeError.
+        return None
     try:
-        rows = await storage.explanation_rows(
-            model_id, prediction_id, max_background_rows
-        )
+        rows = await explanation_rows(model_id, prediction_id, max_background_rows)
     except NotImplementedError:
         return None
     if rows is None:
