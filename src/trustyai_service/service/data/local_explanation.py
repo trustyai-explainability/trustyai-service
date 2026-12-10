@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -18,6 +19,7 @@ from trustyai_service.service.constants import (
 )
 from trustyai_service.service.data.storage import get_global_storage_interface
 from trustyai_service.service.data.synthetic_tags import is_synthetic_tag
+from trustyai_service.service.explainers.local import metrics
 from trustyai_service.service.explainers.local.error_mapping import (
     LocalDataError,
     LocalDataNotFoundError,
@@ -392,6 +394,7 @@ async def load_local_explanation_data(
     )
     normalized_prediction_id = _decode_id_value(prediction_id)
     mode = feature_flags.EXPLAINER_INDEX_MODE
+    started = time.monotonic()
 
     if mode != "scan":
         try:
@@ -408,6 +411,7 @@ async def load_local_explanation_data(
             )
             indexed = None
         if indexed is not None:
+            metrics.record_index_hit()
             if mode == "shadow":
                 try:
                     scanned = await _load_by_scanning(
@@ -423,11 +427,14 @@ async def load_local_explanation_data(
                     )
                 else:
                     _compare_index_and_scan(indexed=indexed, scanned=scanned)
+            metrics.record_storage_seconds(time.monotonic() - started)
             return indexed
 
-    return await _load_by_scanning(
+    scanned = await _load_by_scanning(
         storage, model_id, normalized_prediction_id, max_background_rows
     )
+    metrics.record_storage_seconds(time.monotonic() - started)
+    return scanned
 
 
 async def _load_from_index(
@@ -493,6 +500,7 @@ def _compare_index_and_scan(
         or not np.array_equal(indexed.background, scanned.background)
     )
     if mismatch:
+        metrics.record_index_mismatch()
         logger.error(
             "explainer index and scan disagree",
             extra={
@@ -526,6 +534,7 @@ async def _load_by_scanning(
         prediction_id=prediction_id,
     )
 
+    metrics.record_scan(input_rows)
     background = await _load_background(
         storage,
         _BackgroundSpec(
