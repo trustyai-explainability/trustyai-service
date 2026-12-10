@@ -201,8 +201,15 @@ jobs:
           TRUSTYAI_MIGRATION_TEST_POSTGRES_URL: postgresql+asyncpg://trustyai:trustyai@127.0.0.1:5432/trustyai-database  # pragma: allowlist secret
         run: uv run pytest tests/service/data/migrations -v -n 0 --cov=src --cov-append --cov-report=xml
 
+      # Tokenless uploads are only accepted on unprotected branches. `main` is
+      # protected, so every push upload was rejected with "Token required
+      # because branch is protected" and the default-branch report stayed frozen
+      # at its last accepted upload. Authenticate on pushes; fork and Dependabot
+      # runs have no secret, so they keep the tokenless path that already works.
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           files: ./coverage.xml
-          fail_ci_if_error: false
+          token: ${{ secrets.CODECOV_TOKEN }}
+          # Surface rejected uploads on `main` instead of reporting success.
+          fail_ci_if_error: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
