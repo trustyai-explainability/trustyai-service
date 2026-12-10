@@ -36,6 +36,36 @@ def _flag(name: str, *, default: bool) -> bool:
     return default
 
 
+EXPLAINER_INDEX_ENV = "TRUSTYAI_EXPLAINER_INDEX"
+EXPLAINER_INDEX_MODES = ("scan", "shadow", "index")
+_DEFAULT_INDEX_MODE = "scan"
+
+
+def _index_mode() -> str:
+    """Read the explainer read-path mode: ``scan``, ``shadow`` or ``index``.
+
+    ``scan`` reads storage the pre-index way, ``shadow`` reads the index and also
+    runs the scan to compare, ``index`` trusts the index. Unknown values fall back
+    to ``scan`` with a warning rather than failing the service at import time.
+    """
+    env = os.getenv(EXPLAINER_INDEX_ENV)
+    if env is None:
+        return _DEFAULT_INDEX_MODE
+    normalized = env.strip().lower()
+    if normalized in EXPLAINER_INDEX_MODES:
+        return normalized
+    logger.warning(
+        "Ignoring unrecognized value %r for %s; using %s",
+        env,
+        EXPLAINER_INDEX_ENV,
+        _DEFAULT_INDEX_MODE,
+    )
+    return _DEFAULT_INDEX_MODE
+
+
+# Read-path mode is evaluated once at import, like the endpoint flags.
+EXPLAINER_INDEX_MODE: str = _index_mode()
+
 ENDPOINTS: dict[str, bool] = {
     "fairness": _flag("fairness", default=True),
     "fairness_spd": _flag("fairness_spd", default=True),
