@@ -13,9 +13,9 @@ from trustyai_service.service.constants import (
     METADATA_SUFFIX,
     METADATA_TAGS_COL,
     METADATA_TIMESTAMP_COL,
-    SYNTHETIC_TAG,
 )
 from trustyai_service.service.data.storage import get_global_storage_interface
+from trustyai_service.service.data.synthetic_tags import is_synthetic_tag
 from trustyai_service.service.explainers.local.error_mapping import (
     LocalDataError,
     LocalDataNotFoundError,
@@ -28,8 +28,6 @@ if TYPE_CHECKING:
 
 _CHUNK_SIZE = 1000
 _MATRIX_RANK = 2
-_LEGACY_SYNTHETIC_TAG = "synthetic"
-_SYNTHETIC_TAGS = frozenset({SYNTHETIC_TAG, _LEGACY_SYNTHETIC_TAG})
 
 
 @dataclass(frozen=True)
@@ -98,21 +96,9 @@ def _validate_metadata_row(row: np.ndarray) -> None:
         raise LocalDataError(msg)
 
 
-def _iter_tag_values(value: object) -> list[object]:
-    """Flatten the list-like values used by storage for one tag cell."""
-    if isinstance(value, np.ndarray):
-        value = value.tolist()
-    if isinstance(value, (list, tuple)):
-        values: list[object] = []
-        for item in value:
-            values.extend(_iter_tag_values(item))
-        return values
-    return [] if value is None else [value]
-
-
 def _is_synthetic(value: object) -> bool:
     """Return whether a metadata tag cell carries a synthetic-row tag."""
-    return any(_decode_text(tag) in _SYNTHETIC_TAGS for tag in _iter_tag_values(value))
+    return is_synthetic_tag(value)
 
 
 def _normalize_matrix(

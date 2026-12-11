@@ -26,13 +26,13 @@ from trustyai_service.service.constants import (
     OUTPUT_SUFFIX,
     PARTIAL_PAYLOAD_DATASET_NAME,
     PROTECTED_DATASET_SUFFIX,
-    SYNTHETIC_TAG,
 )
 from trustyai_service.service.data.exceptions import StorageReadError
 from trustyai_service.service.data.metadata.storage_metadata import StorageMetadata
 from trustyai_service.service.data.modelmesh_parser import PartialPayload
 from trustyai_service.service.data.storage import pvc_index
 from trustyai_service.service.data.storage.exceptions import DeserializationError
+from trustyai_service.service.data.synthetic_tags import is_synthetic_tag
 from trustyai_service.service.payloads.service.schema import Schema
 from trustyai_service.service.payloads.service.schema_item import SchemaItem
 from trustyai_service.service.payloads.values.data_type import DataType
@@ -95,33 +95,12 @@ def _decode_text(value: object) -> str:
     return str(value)
 
 
-def _is_synthetic_tags(value: object) -> bool:
-    """Report whether a stored tag cell marks a row synthetic.
-
-    The consumer writes the tag column as a list of tags; migrated Java data can
-    carry a single string. Only synthetic rows are excluded from the organic
-    background, so anything else - including no tags - counts as organic.
-    """
-    if value is None:
-        return False
-    if isinstance(value, np.ndarray):
-        value = value.tolist()
-    if isinstance(value, (list, tuple, set)):
-        return any(_is_synthetic_tags(item) for item in value)
-    if isinstance(value, (bytes, np.bytes_)):
-        value = bytes(value).decode("utf-8", errors="replace")
-    if isinstance(value, str):
-        # Tag cells can be a single token or a comma-separated token list.
-        return any(part.strip() == SYNTHETIC_TAG for part in value.split(","))
-    return False
-
-
 def _synthetic_from_row(row: object) -> bool:
     """Report whether a metadata row carries the synthetic tag."""
     values = list(row)  # type: ignore[arg-type]
     if len(values) <= METADATA_TAGS_COL:
         return False
-    return _is_synthetic_tags(values[METADATA_TAGS_COL])
+    return is_synthetic_tag(values[METADATA_TAGS_COL])
 
 
 class MissingH5PYDataError(Exception):
@@ -242,6 +221,10 @@ class PVCStorage(StorageInterface):
                 if allocated_dataset_name in db:
                     return db[allocated_dataset_name].shape[0]
                 raise MissingH5PYDataError(allocated_dataset_name)
+
+    def _dataset_file_exists(self, dataset_name: str) -> bool:
+        """Return whether the HDF5 file for a dataset exists (never creates it)."""
+        return Path(self._get_filename(dataset_name)).exists()
 
     async def dataset_shape(self, dataset_name: str) -> tuple[int]:
         """Return the shape of the dataset."""
@@ -448,8 +431,12 @@ class PVCStorage(StorageInterface):
                 continue
             try:
                 start_row = await self.dataset_rows(input_dataset)
-            except MissingH5PYDataError:
-                start_row = 0
+            except Exception:
+                logger.warning(
+                    "Skipping explainer index update for %s: unreadable row count",
+                    input_dataset,
+                )
+                continue
             pending.append((rows, input_dataset, start_row))
 
         await super().write_data_batch(datasets)
@@ -528,7 +515,10 @@ class PVCStorage(StorageInterface):
         input_dataset = model_id + INPUT_SUFFIX
         metadata_dataset = model_id + METADATA_SUFFIX
         # read_data deserializes rows: metadata cells are gzip-compressed blobs on
-        # disk, so the raw reader would hand back opaque bytes.
+        # disk, so the raw reader would hand back opaque bytes. Read it before
+        # taking the input lock so no two locks are ever held at once; the clamp
+        # inside the locked rebuild keeps a concurrent ingest from making the
+        # rebuilt index lead the data.
         metadata = await self.read_data(metadata_dataset)
         ids = [_decode_text(row[METADATA_ID_COL]) for row in metadata]
         organic = [
@@ -543,36 +533,101 @@ class PVCStorage(StorageInterface):
         self, input_dataset: str, ids: list[str], organic: list[int]
     ) -> pvc_index.IndexStats:
         """Rebuild the index assuming the caller already holds the dataset lock."""
+        allocated = self.allocate_valid_dataset_name(input_dataset)
         with H5PYContext(self, input_dataset, "a") as db:
+            rows = int(db[allocated].shape[0]) if allocated in db else 0
+            if len(ids) != rows:
+                logger.warning(
+                    "explainer index rebuild clamped metadata ids to input rows",
+                    extra={
+                        "input_dataset": input_dataset,
+                        "metadata_rows": len(ids),
+                        "input_rows": rows,
+                    },
+                )
+            ids = ids[:rows]
+            organic = [position for position in organic if position < rows]
             return pvc_index.rebuild(db, ids, organic)
 
-    async def _indexed_file(self, model_id: str) -> tuple[str, pvc_index.IndexStats]:
-        """Return the index file path, rebuilding when the index disagrees with data."""
+    async def _indexed_file(
+        self, model_id: str
+    ) -> tuple[str, pvc_index.IndexStats, bool]:
+        """Return the index file path, its stats, and whether the mount allows writes.
+
+        A read-only mount never rebuilds: it reports the stats found on disk
+        and the caller decides whether the index can serve. A corrupt index
+        (unreadable ids, broken sorted view) is rebuilt from the metadata
+        instead of crashing the read path.
+        """
         input_dataset = model_id + INPUT_SUFFIX
-        # Read the row count before taking the lock: dataset_rows acquires it too.
-        rows = await self.dataset_rows(input_dataset)
+        allocated = self.allocate_valid_dataset_name(input_dataset)
+        async with self.get_lock(input_dataset):
+            try:
+                if not self._dataset_file_exists(input_dataset):
+                    raise MissingH5PYDataError(allocated)
+                with H5PYContext(self, input_dataset, "a") as db:
+                    stats = pvc_index.read_stats(db)
+                    rows = int(db[allocated].shape[0]) if allocated in db else 0
+                    if stats.indexed_rows == rows:
+                        try:
+                            pvc_index.ensure_sorted(db)
+                        except (
+                            UnicodeDecodeError,
+                            KeyError,
+                            OSError,
+                            ValueError,
+                        ) as exc:
+                            logger.warning(
+                                "explainer index is unreadable (%s); rebuilding",
+                                exc,
+                            )
+                        else:
+                            return self._index_file(input_dataset), stats, True
+                    # fall through to the rebuild
+            except OSError:
+                if not self._dataset_file_exists(input_dataset):
+                    raise MissingH5PYDataError(allocated) from None
+                with H5PYContext(self, input_dataset, "r") as db:
+                    # Never rebuild on a read-only mount: report what is there.
+                    return (
+                        self._index_file(input_dataset),
+                        pvc_index.read_stats(db),
+                        False,
+                    )
+        metadata = await self.read_data(model_id + METADATA_SUFFIX)
+        ids = [_decode_text(row[METADATA_ID_COL]) for row in metadata]
+        organic = [
+            position
+            for position, row in enumerate(metadata)
+            if not _synthetic_from_row(row)
+        ]
         async with self.get_lock(input_dataset):
             with H5PYContext(self, input_dataset, "a") as db:
-                stats = pvc_index.read_stats(db)
-                if stats.indexed_rows == rows:
-                    return self._index_file(input_dataset), stats
-            metadata = await self.read_data(model_id + METADATA_SUFFIX)
-            ids = [_decode_text(row[METADATA_ID_COL]) for row in metadata]
-            organic = [
-                position
-                for position, row in enumerate(metadata)
-                if not _synthetic_from_row(row)
-            ]
-            return (
-                self._index_file(input_dataset),
-                self._rebuild_locked(input_dataset, ids, organic),
-            )
+                rows = int(db[allocated].shape[0]) if allocated in db else 0
+                # The index may lag, never lead: clamp to the rows the input
+                # dataset actually holds.
+                ids = ids[:rows]
+                organic = [position for position in organic if position < rows]
+                if len(metadata) != rows:
+                    logger.warning(
+                        "explainer index rebuild clamped metadata ids to input rows",
+                        extra={
+                            "input_dataset": input_dataset,
+                            "metadata_rows": len(metadata),
+                            "input_rows": rows,
+                        },
+                    )
+                return (
+                    self._index_file(input_dataset),
+                    pvc_index.rebuild(db, ids, organic),
+                    True,
+                )
 
     async def data_version(self, model_id: str) -> int:
         """Return the ingest version recorded with the explainer index."""
         try:
-            _path, stats = await self._indexed_file(model_id)
-        except MissingH5PYDataError:
+            _path, stats, _writable = await self._indexed_file(model_id)
+        except (MissingH5PYDataError, OSError):
             return 0
         return stats.version
 
@@ -580,12 +635,14 @@ class PVCStorage(StorageInterface):
         """Resolve a prediction id to its row index without scanning the dataset."""
         input_dataset = model_id + INPUT_SUFFIX
         try:
-            _path, _stats = await self._indexed_file(model_id)
+            _path, _stats, _writable = await self._indexed_file(model_id)
         except MissingH5PYDataError:
             return None
         async with self.get_lock(input_dataset):
             try:
                 # "a": the first lookup after a write refreshes the sorted view.
+                if not self._dataset_file_exists(input_dataset):
+                    return None
                 with H5PYContext(self, input_dataset, "a") as db:
                     return pvc_index.lookup(db, prediction_id)
             except OSError:
@@ -599,9 +656,16 @@ class PVCStorage(StorageInterface):
         """Return newest organic row indices from the index, excluding one row."""
         input_dataset = model_id + INPUT_SUFFIX
         try:
-            _path, _stats = await self._indexed_file(model_id)
+            _path, stats, writable = await self._indexed_file(model_id)
         except MissingH5PYDataError:
             return []
+        if not writable:
+            rows = await self.dataset_rows(input_dataset)
+            if stats.indexed_rows != rows:
+                # A stale index on a read-only mount: signal unusable so the
+                # caller falls back to the linear scan.
+                msg = "explainer index is unusable on a read-only mount"
+                raise OSError(msg)
         async with self.get_lock(input_dataset):
             with H5PYContext(self, input_dataset, "r") as db:
                 return pvc_index.organic_tail(db, exclude_row, count)

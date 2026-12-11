@@ -207,8 +207,9 @@ async def test_backfill_indexes_every_stored_model(tmp_path: Path) -> None:
 
     from trustyai_service.service.data.storage.backfill import backfill  # noqa: PLC0415
 
-    first = await backfill(storage)
-    second = await backfill(storage)
+    first, failures_first = await backfill(storage)
+    second, failures_second = await backfill(storage)
+    assert failures_first == failures_second == []
     assert first == second == {"model-a": 2, "model-b": 2}
     assert await storage.lookup_row("model-b", "model-b-1") == 1
 
@@ -305,3 +306,169 @@ async def test_partial_index_append_is_invalidated(
     monkeypatch.setattr(pvc_index, "record", original)
 
     assert await storage.lookup_row(MODEL, "partial-1") == 1
+
+
+class _ReadOnlyContext:
+    """H5PYContext double that refuses write-mode opens."""
+
+    def __init__(self, parent, dataset_name, mode):  # noqa: ANN001, ANN204
+        self.parent = parent
+        self.dataset_name = dataset_name
+        self.mode = mode
+        self.filename = parent._get_filename(dataset_name)
+
+    def __enter__(self):  # noqa: ANN204
+        if self.mode == "a":
+            msg = "read-only mount"
+            raise OSError(msg)
+        from pathlib import Path as _Path  # noqa: PLC0415
+
+        if not _Path(self.filename).exists():
+            from trustyai_service.service.data.storage.pvc import (  # noqa: PLC0415
+                MissingH5PYDataError,
+            )
+
+            raise MissingH5PYDataError(self.dataset_name)
+        import h5py  # noqa: PLC0415
+
+        self.db = h5py.File(self.filename, mode="r")
+        return self.db
+
+    def __exit__(self, *_args):  # noqa: ANN002, ANN204
+        if hasattr(self, "db"):
+            self.db.close()
+
+
+@pytest.mark.asyncio
+async def test_read_only_mount_degrades_instead_of_crashing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A read-only mount never rebuilds; reads degrade to scan/None/0."""
+    storage = _storage(tmp_path)
+    ids = await _write_model(storage)
+    await storage.rebuild_explainer_index(MODEL)
+    # Stale the index without the ingest hook: a raw write grows the dataset.
+    await storage.write_data(
+        f"{MODEL}{INPUT_SUFFIX}", np.zeros((1, len(FEATURES))), FEATURES
+    )
+    await storage.write_data(
+        f"{MODEL}{METADATA_SUFFIX}",
+        [["late-id", "2026-01-01T00:09:00", False, ""]],
+        METADATA_COLUMNS,
+    )
+
+    monkeypatch.setattr(
+        "trustyai_service.service.data.storage.pvc.H5PYContext", _ReadOnlyContext
+    )
+
+    assert await storage.lookup_row(MODEL, ids[0]) == 0
+    # The stale index on a read-only mount cannot serve the background.
+    with pytest.raises(OSError, match="read-only mount"):
+        await storage.organic_tail(MODEL, exclude_row=None, count=2)
+    assert await storage.data_version(MODEL) > 0
+
+
+@pytest.mark.asyncio
+async def test_rebuild_clamps_metadata_skew_to_input_rows(tmp_path: Path) -> None:
+    """A metadata/input skew builds a lagging index, never a leading one."""
+    storage = _storage(tmp_path)
+    await storage.write_data(
+        f"{MODEL}{INPUT_SUFFIX}", np.zeros((2, len(FEATURES))), FEATURES
+    )
+    metadata = [[f"id-{position}", "t", False, ""] for position in range(3)]
+    await storage.write_data(
+        f"{MODEL}{METADATA_SUFFIX}", np.array(metadata, dtype=object), METADATA_COLUMNS
+    )
+
+    stats = await storage.rebuild_explainer_index(MODEL)
+
+    assert stats.indexed_rows == 2
+    assert await storage.lookup_row(MODEL, "id-0") == 0
+    assert await storage.lookup_row(MODEL, "id-2") is None
+
+
+@pytest.mark.asyncio
+async def test_corrupt_index_ids_trigger_full_rebuild(tmp_path: Path) -> None:
+    """Garbage id bytes do not crash the read path; the index rebuilds."""
+    storage = _storage(tmp_path)
+    ids = await _write_model(storage)
+    await storage.rebuild_explainer_index(MODEL)
+    from trustyai_service.service.data.storage.pvc import H5PYContext  # noqa: PLC0415
+
+    with H5PYContext(storage, f"{MODEL}{INPUT_SUFFIX}", "a") as db:
+        ds = db[f"{pvc_index.INDEX_GROUP}/{pvc_index._IDS}"]
+        ds[0] = b"\xff\xfe\xfd-not-utf8"
+
+    assert await storage.lookup_row(MODEL, ids[0]) == 0
+
+
+@pytest.mark.asyncio
+async def test_rebuild_uses_deserialized_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The gzip pin: rebuild deserializes metadata via read_data, not raw bytes."""
+    storage = _storage(tmp_path)
+    ids = await _write_model(storage)
+    calls = 0
+    original_read_data = storage.read_data
+
+    async def counting_read_data(*args, **kwargs):  # noqa: ANN003, ANN002, ANN202
+        nonlocal calls
+        calls += 1
+        return await original_read_data(*args, **kwargs)
+
+    monkeypatch.setattr(storage, "read_data", counting_read_data)
+    stats = await storage.rebuild_explainer_index(MODEL)
+
+    assert calls >= 1
+    assert stats.indexed_rows == len(ids)
+    assert await storage.lookup_row(MODEL, ids[0]) == 0
+
+
+@pytest.mark.asyncio
+async def test_backfill_isolates_a_failing_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One broken model does not abort the rest of the backfill."""
+    storage = _storage(tmp_path)
+    for model, rows in (("good-model", 2), ("bad-model", 1)):
+        await storage.write_data(
+            f"{model}{INPUT_SUFFIX}", np.zeros((rows, len(FEATURES))), FEATURES
+        )
+        await storage.write_data(
+            f"{model}{METADATA_SUFFIX}",
+            np.array([[f"{model}-0", "t", False, ""]] * rows, dtype=object),
+            METADATA_COLUMNS,
+        )
+
+    original_read_data = storage.read_data
+
+    async def selective_read_data(dataset_name, *args, **kwargs):  # noqa: ANN001, ANN003, ANN002, ANN202
+        if "bad-model" in dataset_name:
+            msg = "corrupt metadata"
+            raise ValueError(msg)
+        return await original_read_data(dataset_name, *args, **kwargs)
+
+    monkeypatch.setattr(storage, "read_data", selective_read_data)
+
+    from trustyai_service.service.data.storage.backfill import backfill  # noqa: PLC0415
+
+    indexed, failures = await backfill(storage)
+
+    assert indexed == {"good-model": 2}
+    assert failures == ["bad-model"]
+
+
+@pytest.mark.asyncio
+async def test_index_missing_format_version_rebuilds(tmp_path: Path) -> None:
+    """An index without a format marker is treated as absent and rebuilt."""
+    from trustyai_service.service.data.storage.pvc import H5PYContext  # noqa: PLC0415
+
+    storage = _storage(tmp_path)
+    ids = await _write_model(storage)
+    await storage.rebuild_explainer_index(MODEL)
+    with H5PYContext(storage, f"{MODEL}{INPUT_SUFFIX}", "a") as db:
+        del db[pvc_index.INDEX_GROUP].attrs["format_version"]
+
+    assert await storage.lookup_row(MODEL, ids[0]) == 0
