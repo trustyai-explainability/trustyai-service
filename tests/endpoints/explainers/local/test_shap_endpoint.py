@@ -21,6 +21,7 @@ from trustyai_service.endpoints.explainers import local_shap
 from trustyai_service.service.data.local_explanation import (
     LocalExplanationData,
 )
+from trustyai_service.service.explainers.local import endpoint_runtime
 from trustyai_service.service.explainers.local.error_mapping import (
     LocalDataNotFoundError,
 )
@@ -192,7 +193,7 @@ def _install_worker_doubles(  # noqa: PLR0913
         return await asyncio.to_thread(function)
 
     monkeypatch.setattr(local_shap, "_SHAP_AVAILABLE", True)
-    monkeypatch.setattr(local_shap, "load_local_explanation_data", load_data)
+    monkeypatch.setattr(endpoint_runtime, "load_local_explanation_data", load_data)
     monkeypatch.setattr(local_shap, "create_prediction_execution", create_execution)
     monkeypatch.setattr(local_shap, "compute_shap_result", compute_result)
     monkeypatch.setattr(local_shap, "compute_confidence_intervals", compute_confidence)
@@ -417,7 +418,7 @@ def test_regression_class_index_is_rejected_before_worker_or_execution(
     monkeypatch.setattr(local_shap, "_SHAP_AVAILABLE", True)
     monkeypatch.setattr(local_shap, "run_local_worker", run_worker)
     monkeypatch.setattr(local_shap, "create_prediction_execution", create_execution)
-    monkeypatch.setattr(local_shap, "load_local_explanation_data", load_data)
+    monkeypatch.setattr(endpoint_runtime, "load_local_explanation_data", load_data)
 
     response = TestClient(_app()).post(
         "/explainers/local/shap",
@@ -583,7 +584,7 @@ def test_missing_output_dataset_does_not_prevent_model_explanation(
 ) -> None:
     """Use the real loader when storage has only inputs and metadata."""
     execution = _Execution()
-    actual_load_data = local_shap.load_local_explanation_data
+    actual_load_data = endpoint_runtime.load_local_explanation_data
     _install_worker_doubles(monkeypatch, execution=execution)
     storage = LocalStorage()
 
@@ -596,7 +597,9 @@ def test_missing_output_dataset_does_not_prevent_model_explanation(
         "trustyai_service.service.data.local_explanation.get_global_storage_interface",
         lambda: storage,
     )
-    monkeypatch.setattr(local_shap, "load_local_explanation_data", actual_load_data)
+    monkeypatch.setattr(
+        endpoint_runtime, "load_local_explanation_data", actual_load_data
+    )
 
     response = TestClient(_app()).post(
         "/explainers/local/shap",
@@ -709,7 +712,7 @@ def test_binary_classification_defaults_to_class_one_and_reuses_instance_call(
     assert response.status_code == HTTPStatus.OK, response.text
     payload = response.json()
     assert payload["class_index"] == 1
-    assert payload["prediction_output"] == pytest.approx(0.75)
+    assert payload["prediction_output"] == pytest.approx([0.25, 0.75])
     assert len(execution.provider.calls) == 1
     assert captured["primary_kwargs"]["instance_prediction"] == pytest.approx(0.75)  # type: ignore[index]
 
@@ -756,7 +759,7 @@ def test_wider_classification_uses_explicit_class_index(
 
     assert response.status_code == HTTPStatus.OK, response.text
     assert response.json()["class_index"] == 2
-    assert response.json()["prediction_output"] == pytest.approx(0.5)
+    assert response.json()["prediction_output"] == pytest.approx([0.2, 0.3, 0.5])
 
 
 def test_wider_classification_rejects_out_of_range_class_index(
@@ -820,7 +823,7 @@ def test_one_column_positive_probability_rules(
     assert response.status_code == status, response.text
     if status == HTTPStatus.OK:
         assert response.json()["class_index"] == 1
-        assert response.json()["prediction_output"] == pytest.approx(0.75)
+        assert response.json()["prediction_output"] == pytest.approx([0.75])
 
 
 def test_logit_rejects_probability_endpoints_before_core(
@@ -894,7 +897,7 @@ def test_loader_is_awaited_on_the_endpoint_loop(
         loops["worker"] = asyncio.get_running_loop()
         return await asyncio.to_thread(function)
 
-    monkeypatch.setattr(local_shap, "load_local_explanation_data", load_data)
+    monkeypatch.setattr(endpoint_runtime, "load_local_explanation_data", load_data)
     monkeypatch.setattr(local_shap, "run_local_worker", run_worker)
     response = TestClient(_app()).post("/explainers/local/shap", json=_payload())
 
@@ -948,7 +951,7 @@ def test_provider_failures_use_shared_mapper_without_partial_explanation(
         """Execute the worker so the shared mapper sees the original error."""
         return await asyncio.to_thread(function)
 
-    monkeypatch.setattr(local_shap, "load_local_explanation_data", load_data)
+    monkeypatch.setattr(endpoint_runtime, "load_local_explanation_data", load_data)
     monkeypatch.setattr(local_shap, "create_prediction_execution", fail_execution)
     monkeypatch.setattr(local_shap, "run_local_worker", run_worker)
 
@@ -973,7 +976,7 @@ def test_missing_background_and_missing_storage_use_shared_mapper(
         message = "No organic background data is available"
         raise LocalDataNotFoundError(message)
 
-    monkeypatch.setattr(local_shap, "load_local_explanation_data", no_background)
+    monkeypatch.setattr(endpoint_runtime, "load_local_explanation_data", no_background)
     response = TestClient(_app()).post(
         "/explainers/local/shap", json=_payload(explainer={"confidence": 1.0})
     )
@@ -985,7 +988,7 @@ def test_missing_background_and_missing_storage_use_shared_mapper(
         message = "private storage detail"
         raise LocalDataNotFoundError(message)
 
-    monkeypatch.setattr(local_shap, "load_local_explanation_data", missing_data)
+    monkeypatch.setattr(endpoint_runtime, "load_local_explanation_data", missing_data)
     response = TestClient(_app()).post(
         "/explainers/local/shap", json=_payload(explainer={"confidence": 1.0})
     )
@@ -1006,7 +1009,9 @@ def test_unexpected_loader_failure_remains_an_internal_error(
         message = "private backend failure"
         raise ValueError(message)
 
-    monkeypatch.setattr(local_shap, "load_local_explanation_data", backend_failure)
+    monkeypatch.setattr(
+        endpoint_runtime, "load_local_explanation_data", backend_failure
+    )
     response = TestClient(_app()).post(
         "/explainers/local/shap",
         json=_payload(explainer={"confidence": 1.0}),
@@ -1038,7 +1043,7 @@ def test_shap_failure_log_is_structured_and_safe(
         raise error
 
     monkeypatch.setattr(local_shap, "_SHAP_AVAILABLE", True)
-    monkeypatch.setattr(local_shap, "load_local_explanation_data", load_data)
+    monkeypatch.setattr(endpoint_runtime, "load_local_explanation_data", load_data)
     monkeypatch.setattr(local_shap, "create_prediction_execution", create_execution)
     monkeypatch.setattr(local_shap, "compute_shap_result", fail_result)
     caplog.set_level(logging.WARNING, logger=local_shap.__name__)
@@ -1111,3 +1116,71 @@ def test_worker_deadline_stops_cpu_stage_and_closes_provider(
 
     assert cleaned.wait(timeout=1.0)
     assert execution.close_calls == 1
+
+
+def test_single_probability_is_rejected_for_regression(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """single_probability has no meaning for scalar regression output."""
+    execution = _Execution()
+    _install_worker_doubles(monkeypatch, execution=execution, data=_data())
+
+    response = TestClient(_app()).post(
+        "/explainers/local/shap",
+        json=_payload(
+            task="REGRESSION",
+            explainer={"confidence": 1.0, "single_probability": True},
+        ),
+    )
+
+    assert response.status_code == HTTPStatus.BAD_REQUEST
+    assert response.json()["detail"]["code"] == "invalid_request"
+
+
+def test_seed_above_uint32_is_rejected_at_request_validation() -> None:
+    """Keep the SHAP seed range aligned with the sibling LIME endpoint."""
+    response = TestClient(_app()).post(
+        "/explainers/local/shap",
+        json=_payload(task="REGRESSION", explainer={"seed": 2**32}),
+    )
+
+    assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+
+
+def test_over_budget_request_is_rejected_before_provider_traffic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject an oversized request with 400 before the model is contacted."""
+    execution = _Execution()
+    execution_called: list[bool] = []
+
+    def execution_spy(*_args: object, **_kwargs: object) -> _Execution:
+        """Record an unexpected provider setup."""
+        execution_called.append(True)
+        return execution
+
+    wide_instance = np.zeros(640)
+    wide_data = LocalExplanationData(
+        model_id="model",
+        prediction_id="target",
+        instance=wide_instance,
+        feature_names=[f"f{i}" for i in range(640)],
+        background=np.zeros((2, 640)),
+    )
+    _install_worker_doubles(
+        monkeypatch,
+        execution=execution,
+        data=wide_data,
+    )
+    monkeypatch.setattr(local_shap, "create_prediction_execution", execution_spy)
+
+    response = TestClient(_app()).post(
+        "/explainers/local/shap",
+        json=_payload(
+            explainer={"n_samples": 100_000, "confidence": 1.0},
+        ),
+    )
+
+    assert response.status_code == HTTPStatus.BAD_REQUEST
+    assert response.json()["detail"]["code"] == "invalid_request"
+    assert execution_called == []

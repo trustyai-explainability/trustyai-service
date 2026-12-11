@@ -170,10 +170,10 @@ def test_classification_shap_supports_identity_and_logit_link_spaces(
     assert response.status_code == 200, response.text
     payload = response.json()
     assert payload["class_index"] == class_index
-    expected_output = 0.75 if class_index == 1 else 0.25
-    assert payload["prediction_output"] == pytest.approx(expected_output)
+    assert payload["prediction_output"] == pytest.approx([0.25, 0.75])
+    expected_raw = 0.75 if class_index == 1 else 0.25
     expected_linked = (
-        expected_output
+        expected_raw
         if link == "IDENTITY"
         else np.log(3.0) * (1 if class_index == 1 else -1)
     )
