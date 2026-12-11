@@ -230,6 +230,16 @@ class PVCStorage(StorageInterface):
         """Return whether the HDF5 file for a dataset exists (never creates it)."""
         return Path(self._get_filename(dataset_name)).exists()
 
+    def _index_writable(self, input_dataset: str) -> bool:
+        """Return whether the index file accepts write-mode opens (cheap probe)."""
+        if not self._dataset_file_exists(input_dataset):
+            return False
+        try:
+            with H5PYContext(self, input_dataset, "a"):
+                return True
+        except OSError:
+            return False
+
     async def dataset_shape(self, dataset_name: str) -> tuple[int]:
         """Return the shape of the dataset."""
         allocated_dataset_name = self.allocate_valid_dataset_name(dataset_name)
@@ -435,6 +445,9 @@ class PVCStorage(StorageInterface):
                 continue
             try:
                 start_row = await self.dataset_rows(input_dataset)
+            except MissingH5PYDataError:
+                # First batch for the model: the dataset does not exist yet.
+                start_row = 0
             except Exception:
                 logger.warning(
                     "Skipping explainer index update for %s: unreadable row count",
@@ -680,7 +693,10 @@ class PVCStorage(StorageInterface):
         prediction_id: str,
         background_size: int,
     ) -> tuple[np.ndarray, np.ndarray, list[str]] | None:
-        """Load instance, background and feature names in a single file open.
+        """Load instance, background and feature names in one locked read.
+
+        The happy path opens the file twice: a lightweight existence probe,
+        then one write-capable open that stats, sorts, reads, and gathers.
 
         Raises:
             _IndexStaleError: internally, when the index disagrees with the data;
@@ -706,6 +722,15 @@ class PVCStorage(StorageInterface):
                     logger.warning(
                         "explainer index still disagrees with data for model=%s; "
                         "falling back to scan",
+                        model_id,
+                    )
+                    return None
+                if not self._index_writable(input_dataset):
+                    # Read-only mount: a stale index is unusable; do not pay a
+                    # full metadata deserialize to discover that fact.
+                    logger.warning(
+                        "explainer index is stale on a read-only mount for "
+                        "model=%s; falling back to scan",
                         model_id,
                     )
                     return None
@@ -738,7 +763,7 @@ class PVCStorage(StorageInterface):
                         read_only=True,
                     )
 
-    def _explanation_rows_locked(
+    def _explanation_rows_locked(  # noqa: PLR0911
         self,
         db: h5py.File,
         allocated: str,
@@ -754,11 +779,15 @@ class PVCStorage(StorageInterface):
         # a concurrent append must not make a stale index look current.
         if pvc_index.read_stats(db).indexed_rows != int(db[allocated].shape[0]):
             raise _IndexStaleError
-        target_row = (
-            pvc_index.scan_lookup(db, prediction_id)
-            if read_only
-            else pvc_index.lookup(db, prediction_id)
-        )
+        if read_only:
+            target_row = pvc_index.scan_lookup(db, prediction_id)
+        else:
+            matches = pvc_index.lookup_all(db, prediction_id)
+            if len(matches) > 1:
+                # Ambiguous id: let the authoritative scan path raise the
+                # typed data error instead of serving an arbitrary row.
+                return None
+            target_row = matches[0] if matches else None
         if target_row is None:
             return None
         background_rows = pvc_index.organic_tail(db, target_row, background_size)
@@ -768,6 +797,10 @@ class PVCStorage(StorageInterface):
             # its typed data error instead of silently serving an empty background.
             return None
         dataset = db[allocated]
+        if dataset.dtype.kind == "V" or dataset.attrs.get(BYTES_ATTRIBUTE) is True:
+            # Serialized input data: the scan path deserializes it. The index
+            # path must not serve raw gzip blobs as feature matrices.
+            return None
         # One gather: h5py needs increasing indices, so reorder in memory.
         wanted = [target_row, *background_rows]
         unique = sorted(set(wanted))
@@ -780,11 +813,14 @@ class PVCStorage(StorageInterface):
             else np.empty((0, instance.shape[1]))
         )
         attrs = dataset.attrs
-        names = (
-            attrs[COLUMN_ALIAS_ATTRIBUTE]
-            if COLUMN_ALIAS_ATTRIBUTE in attrs
-            else attrs[COLUMN_NAMES_ATTRIBUTE]
-        )
+        if COLUMN_ALIAS_ATTRIBUTE in attrs:
+            names = attrs[COLUMN_ALIAS_ATTRIBUTE]
+        elif COLUMN_NAMES_ATTRIBUTE in attrs:
+            names = attrs[COLUMN_NAMES_ATTRIBUTE]
+        else:
+            # Aliases missing on both keys: the scanning path raises its typed
+            # data error; fall back to it instead of crashing here.
+            return None
         return instance, background, [_decode_text(name) for name in names]
 
     async def read_rows(self, dataset_name: str, rows: list[int]) -> np.ndarray:
@@ -866,9 +902,11 @@ class PVCStorage(StorageInterface):
         async with self.get_lock(allocated_dataset_name):
             with H5PYContext(self, dataset_name, "r") as db:
                 if allocated_dataset_name in db:
-                    if COLUMN_ALIAS_ATTRIBUTE in db[dataset_name].attrs:
+                    if COLUMN_ALIAS_ATTRIBUTE in db[allocated_dataset_name].attrs:
                         return db[allocated_dataset_name].attrs[COLUMN_ALIAS_ATTRIBUTE]
-                    return db[allocated_dataset_name].attrs[COLUMN_NAMES_ATTRIBUTE]
+                    return db[allocated_dataset_name].attrs.get(
+                        COLUMN_NAMES_ATTRIBUTE, []
+                    )
                 raise MissingH5PYDataError(allocated_dataset_name)
 
     async def apply_name_mapping(

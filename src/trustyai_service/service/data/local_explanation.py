@@ -452,6 +452,24 @@ async def _load_from_index(
         # the caller scan rather than turning an index miss into a 404.
         return None
     instance, background, feature_names = rows
+    feature_names = [str(name) for name in feature_names]
+    if not feature_names or len(set(feature_names)) != len(feature_names):
+        # Same stored-data defect the scanning path rejects; never serve it
+        # silently from the index just because the index read worked.
+        msg = "Stored input aliases are missing or ambiguous"
+        raise LocalDataError(msg)
+    instance = _numeric_matrix(
+        instance,
+        expected_rows=1,
+        expected_columns=len(feature_names),
+        name="input",
+    )
+    background = _numeric_matrix(
+        background,
+        expected_rows=int(background.shape[0]),
+        expected_columns=len(feature_names),
+        name="input",
+    )
     return LocalExplanationData(
         model_id=model_id,
         prediction_id=prediction_id,
@@ -479,7 +497,6 @@ def _compare_index_and_scan(
             "explainer index and scan disagree",
             extra={
                 "model_name": indexed.model_id,
-                "prediction_id": indexed.prediction_id,
                 "indexed_rows": int(indexed.background.shape[0]),
                 "scanned_rows": int(scanned.background.shape[0]),
             },

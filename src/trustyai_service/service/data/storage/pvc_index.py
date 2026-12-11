@@ -262,6 +262,35 @@ def lookup(db: h5py.File, prediction_id: str) -> int | None:
     return None
 
 
+def lookup_all(db: h5py.File, prediction_id: str) -> list[int]:
+    """Return every row whose id equals ``prediction_id``.
+
+    Empty when absent, more than one when ambiguous — callers fall back to
+    the authoritative scan path in both cases they cannot distinguish.
+    """
+    if not index_exists(db):
+        return []
+    ensure_sorted(db)
+    ids = db[f"{INDEX_GROUP}/{_SORTED_IDS}"]
+    rows = db[f"{INDEX_GROUP}/{_SORTED_ROWS}"]
+    low, high = 0, int(ids.shape[0])
+    while low < high:
+        middle = (low + high) // 2
+        if _decode(ids[middle]) < prediction_id:
+            low = middle + 1
+        else:
+            high = middle
+    left = low
+    high = int(ids.shape[0])
+    while low < high:
+        middle = (low + high) // 2
+        if _decode(ids[middle]) <= prediction_id:
+            low = middle + 1
+        else:
+            high = middle
+    return [int(rows[position]) for position in range(left, low)]
+
+
 def scan_lookup(db: h5py.File, prediction_id: str) -> int | None:
     """Resolve an id without writing, for read-only filesystems.
 
@@ -272,6 +301,8 @@ def scan_lookup(db: h5py.File, prediction_id: str) -> int | None:
         return None
     ids = db[f"{INDEX_GROUP}/{_IDS}"]
     rows = db[f"{INDEX_GROUP}/{_ROWS}"]
+    found = None
+    matches = 0
     for position in range(int(ids.shape[0])):
         try:
             decoded = _decode(ids[position])
@@ -280,8 +311,13 @@ def scan_lookup(db: h5py.File, prediction_id: str) -> int | None:
             # falls back to scanning the raw metadata instead.
             return None
         if decoded == prediction_id:
-            return int(rows[position])
-    return None
+            found = position
+            matches += 1
+            if matches > 1:
+                # Ambiguous id: let the authoritative scan path raise the typed
+                # data error instead of picking an arbitrary row.
+                return None
+    return int(rows[found]) if matches == 1 else None
 
 
 def organic_tail(db: h5py.File, exclude_row: int | None, count: int) -> list[int]:
