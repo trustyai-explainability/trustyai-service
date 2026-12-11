@@ -2,26 +2,21 @@ name: Explainability Performance
 
 # Regression gate for the local explainer request path.
 #
-# Scope note: this workflow is deliberately path-filtered so it cannot become a
-# red required check on unrelated PRs before the index path is the default. Pin
-# the order when making this required: the index default (#472) must be live on
-# main and merged with the fallback-visibility fix (#477) first; then drop the
-# `paths:` filter, then make the job a required check on the `perf` job id.
+# The index path is the product default, so this runs on every pull request and
+# on pushes to main. Merge only after the default flip (#472) and the
+# fallback-visibility fix (#477) are live on main; otherwise this is a red,
+# legitimately failing required check on every unrelated PR.
+#
+# After merging, mark the `perf` job ("Explainability Performance") as a
+# required status check in Settings -> Branches -> main.
 #
 # Thresholds and the measurement contract live in tests/perf/test_explainability_perf.py.
 
 on:
   pull_request:
     branches: [main, "perf/**", "codex/**"]
-    paths:
-      - "tests/perf/**"
-      - "src/trustyai_service/service/data/**"
-      - "src/trustyai_service/endpoints/explainers/**"
-      - "src/trustyai_service/service/explainers/**"
-      - "src/trustyai_service/core/explainers/**"
-      - "pyproject.toml"
-      - "uv.lock"
-      - ".github/workflows/explainability-perf.yaml"
+  push:
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
@@ -33,6 +28,7 @@ permissions:
 
 jobs:
   perf:
+    name: Explainability Performance
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # Measure the read path this job is meant to protect, not the host default.
@@ -40,7 +36,6 @@ jobs:
     # runners vary, and row independence (A1) is the assertion that catches
     # real regressions.
     env:
-      TRUSTYAI_EXPLAINER_INDEX: index
       GATE_MAX_FIXED_COST_MS: "50"
       TRUSTYAI_EXPLAINER_ADMISSION_TIMEOUT: "30"
     steps:
