@@ -455,7 +455,7 @@ async def _load_from_index(
     can fall back to scanning.
     """
     explanation_rows = getattr(storage, "explanation_rows", None)
-    if explanation_rows is None:
+    if not callable(explanation_rows):
         # Duck-typed test doubles and older third-party backends may predate the
         # capability; treat them as scan-only rather than raising AttributeError.
         return None
