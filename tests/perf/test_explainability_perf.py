@@ -245,14 +245,28 @@ def shadow_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
 
 
 def test_a6_shadow_parity(shadow_stack: Stack) -> None:
-    """A6: the indexed and scanned views agree on every request."""
+    """A6: the indexed and scanned views agree on every request.
+
+    Engagement is asserted too: the shadow scan must actually run, otherwise
+    the mismatch counter stays flat for the wrong reason (no comparison at
+    all), which would make this assertion pass vacuously.
+    """
     model = "perf-shadow"
     prediction_id = seed(shadow_stack.api, model, SMALL_ROWS)
     payload = explanation_payload(model, prediction_id, shadow_stack.stub.url, SAMPLES)
     before = metric_value(shadow_stack.api, "trustyai_explanation_index_mismatch_total")
+    scanned_before = metric_value(
+        shadow_stack.api, "trustyai_explanation_rows_scanned_sum"
+    )
     measure(shadow_stack.api, payload, 1)
     measure(shadow_stack.api, payload, 3)
     after = metric_value(shadow_stack.api, "trustyai_explanation_index_mismatch_total")
+    scanned_after = metric_value(
+        shadow_stack.api, "trustyai_explanation_rows_scanned_sum"
+    )
+    assert scanned_after > scanned_before, (
+        "shadow scan never ran; A6 would pass vacuously"
+    )
     assert after == before, f"{after - before} index/scan mismatches in shadow mode"
 
 

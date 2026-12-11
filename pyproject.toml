@@ -137,6 +137,7 @@ ignore = [
 "src/trustyai_service/service/config/registry.py" = ["PLR0913"]
 # === TEST FILES ===
 "tests/**" = ["S101", "PT019", "SLF001", "PLR2004"]
+"tests/perf/perf_support.py" = ["S310", "S603", "S607"]  # loopback-only subprocess/URLs, schemes asserted in _request
 "tests/service/test_health_checks.py" = ["S106", "ANN001", "FBT003"]
 "tests/service/config/*.py" = ["D102"]
 "tests/core/metrics/test_fairness.py" = ["N803", "N806"]
@@ -155,7 +156,10 @@ ignore = [
 [tool.pytest.ini_options]
 asyncio_mode = "strict"
 asyncio_default_fixture_loop_scope = "function"
-addopts = "--dist=loadgroup -n 4"
+addopts = "--dist=loadgroup -n 4 -m 'not perf'"
+markers = [
+    "perf: performance gate; excluded from the default suite",
+]
 
 [tool.bandit]
 exclude_dirs = ["tests/"]
