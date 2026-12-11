@@ -26,6 +26,7 @@ from trustyai_service.service.data.metadata.storage_metadata import (
 )
 from trustyai_service.service.data.model_data import ModelData
 from trustyai_service.service.data.storage import get_global_storage_interface
+from trustyai_service.service.data.synthetic_tags import is_synthetic_tag
 from trustyai_service.service.payloads.service.schema import Schema
 from trustyai_service.service.payloads.service.schema_item import SchemaItem
 from trustyai_service.service.payloads.values.data_type import DataType
@@ -184,29 +185,10 @@ class DataSource:
         """
         df = await self.get_dataframe_with_batch_size(model_id, batch_size)
 
-        # Filter out synthetic rows — check if SYNTHETIC_TAG is in the tags list.
-        # For backward compatibility, also check for legacy boolean columns and legacy tag values.
+        # Filter out synthetic rows. For backward compatibility, also check
+        # for legacy boolean columns carrying the same tag names.
         if "tags" in df.columns:
-            # Current format: tags is a list, check if SYNTHETIC_TAG or legacy "synthetic" is in it
-            # Normalize tags to handle NumPy arrays that cause ambiguous truth value errors
-            def _normalize_tags(tags_cell: object) -> list:
-                """Convert tags cell to list, handling NumPy arrays."""
-                if isinstance(tags_cell, np.ndarray):
-                    return tags_cell.tolist()
-                if isinstance(tags_cell, list):
-                    return tags_cell
-                if tags_cell is None:
-                    return []
-                return [tags_cell]
-
-            df = df[
-                ~df["tags"].apply(
-                    lambda tags_cell: (
-                        SYNTHETIC_TAG in _normalize_tags(tags_cell)
-                        or "synthetic" in _normalize_tags(tags_cell)
-                    )
-                )
-            ]
+            df = df[~df["tags"].apply(is_synthetic_tag)]
         else:
             # Legacy format: synthetic was a boolean column
             for col in (SYNTHETIC_TAG, "synthetic"):
