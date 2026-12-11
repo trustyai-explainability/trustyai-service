@@ -396,45 +396,51 @@ async def load_local_explanation_data(
     mode = feature_flags.EXPLAINER_INDEX_MODE
     started = time.monotonic()
 
-    if mode != "scan":
-        try:
-            indexed = await _load_from_index(
-                storage, model_id, normalized_prediction_id, max_background_rows
-            )
-        except OSError as exc:
-            # A stale index on a read-only mount cannot be rebuilt. Fall back to
-            # the scanning path instead of failing an otherwise serviceable read.
-            logger.warning(
-                "explainer index read failed for model=%s; scanning instead",
-                model_id,
-                exc_info=exc,
-            )
-            indexed = None
-        if indexed is not None:
-            metrics.record_index_hit()
-            if mode == "shadow":
-                try:
-                    scanned = await _load_by_scanning(
-                        storage, model_id, normalized_prediction_id, max_background_rows
-                    )
-                except (LocalDataError, OSError) as exc:
-                    # Shadow comparison must not turn a valid indexed result into a
-                    # failed request.
-                    logger.warning(
-                        "shadow scan failed for model=%s; serving the indexed result",
-                        model_id,
-                        exc_info=exc,
-                    )
-                else:
-                    _compare_index_and_scan(indexed=indexed, scanned=scanned)
-            metrics.record_storage_seconds(time.monotonic() - started)
-            return indexed
+    try:
+        if mode != "scan":
+            try:
+                indexed = await _load_from_index(
+                    storage, model_id, normalized_prediction_id, max_background_rows
+                )
+            except OSError as exc:
+                # A stale index on a read-only mount cannot be rebuilt. Fall back to
+                # the scanning path instead of failing an otherwise serviceable read.
+                logger.warning(
+                    "explainer index read failed for model=%s; scanning instead",
+                    model_id,
+                    exc_info=exc,
+                )
+                indexed = None
+            if indexed is not None:
+                if mode != "shadow":
+                    # In shadow mode the scan below records the cost of the
+                    # shadow read; in pure index mode a zero records the hit.
+                    metrics.record_index_hit()
+                if mode == "shadow":
+                    try:
+                        scanned = await _load_by_scanning(
+                            storage,
+                            model_id,
+                            normalized_prediction_id,
+                            max_background_rows,
+                        )
+                    except (LocalDataError, OSError) as exc:
+                        # Shadow comparison must not turn a valid indexed result into a
+                        # failed request.
+                        logger.warning(
+                            "shadow scan failed for model=%s; serving the indexed result",
+                            model_id,
+                            exc_info=exc,
+                        )
+                    else:
+                        _compare_index_and_scan(indexed=indexed, scanned=scanned)
+                return indexed
 
-    scanned = await _load_by_scanning(
-        storage, model_id, normalized_prediction_id, max_background_rows
-    )
-    metrics.record_storage_seconds(time.monotonic() - started)
-    return scanned
+        return await _load_by_scanning(
+            storage, model_id, normalized_prediction_id, max_background_rows
+        )
+    finally:
+        metrics.record_storage_seconds(time.monotonic() - started)
 
 
 async def _load_from_index(

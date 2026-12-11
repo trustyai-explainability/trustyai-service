@@ -5,15 +5,19 @@ semaphore: throughput did not improve with concurrency (1.0x at four workers) an
 every request beyond the fourth was rejected with ``503`` on arrival. This module
 replaces it with:
 
-* capacity derived from the CPU by default (``min(32, 4 x cpu)``), overridable
+* capacity derived from the host CPU by default (``min(32, 4 x cpu)`` via
+  ``os.sched_getaffinity``; cgroup CPU quota is not consulted), overridable
   with ``TRUSTYAI_EXPLAINER_MAX_CONCURRENCY``;
 * a bounded wait queue (``TRUSTYAI_EXPLAINER_QUEUE_DEPTH``, default equal to the
   capacity) so a burst is absorbed rather than rejected;
 * a separate admission wait (``TRUSTYAI_EXPLAINER_ADMISSION_TIMEOUT``, default
   5 seconds) so a queued request cannot consume its whole execution budget while
   waiting;
-* rejection only when the queue is full or admission times out, still as
-  ``LocalWorkerCapacityError`` so the documented error contract does not change.
+* rejection only when the wait queue is full, admission times out, or the
+  request budget elapsed before a slot was granted, still as
+  ``LocalWorkerCapacityError`` so the documented error contract does not
+  change. At the exact capacity boundary with a wake pending, a caller may
+  still be rejected; clients should treat 503 as retryable.
 
 Cancelling or timing out the caller does not cancel the underlying thread: the
 shield lets it finish its provider cleanup, and the admission slot is held until
@@ -28,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import time
 from typing import TYPE_CHECKING, cast
@@ -46,7 +51,12 @@ _CPU_MULTIPLIER = 4
 
 
 def _cpu_count() -> int:
-    """Return the CPUs available to this process, respecting affinity."""
+    """Return the host CPUs visible to this process via affinity.
+
+    This does not account for cgroup CPU quota; on a large host with a small
+    container limit, capacity stays at the host-derived default (32 max) and
+    should be overridden with ``TRUSTYAI_EXPLAINER_MAX_CONCURRENCY``.
+    """
     try:
         return len(os.sched_getaffinity(0))
     except (AttributeError, OSError):
@@ -84,7 +94,7 @@ def _positive_float(name: str, default: float) -> float:
     except ValueError:
         logger.warning("Ignoring non-numeric %s=%r; using %.1f", name, raw, default)
         return default
-    if value <= 0:
+    if not math.isfinite(value) or value <= 0:
         logger.warning("Ignoring non-positive %s=%r; using %.1f", name, raw, default)
         return default
     return value
@@ -136,7 +146,8 @@ async def run_local_worker[T](function: Callable[[], T], duration: float) -> T:
         T: whatever ``function`` returns.
 
     Raises:
-        LocalWorkerCapacityError: the wait queue is full, or admission timed out.
+        LocalWorkerCapacityError: the wait queue is full, admission timed out,
+            or the request budget elapsed before a slot was granted.
         TimeoutError: the work outlived its budget after being admitted.
 
     """
