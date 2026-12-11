@@ -981,6 +981,44 @@ def test_predict_rejects_longdouble_integer_overflow_before_post(
         provider.close()
 
 
+def test_predict_returns_empty_output_for_zero_rows_on_fixed_shape(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Return an empty matrix instead of raising for fixed rank-one inputs."""
+    posts: list[object] = []
+
+    class Client:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def get(self, _url: str, **_kwargs: object) -> _ProviderResponse:
+            return _ProviderResponse(
+                _metadata_payload(
+                    inputs=[{"name": "features", "datatype": "FP64", "shape": [3]}],
+                    outputs=[{"name": "prediction", "datatype": "FP64", "shape": [1]}],
+                )
+            )
+
+        def post(self, _url: str, **kwargs: object) -> _ProviderResponse:
+            posts.append(kwargs["json"])
+            return _ProviderResponse(_output_payload(shape=[1, 1], data=[0.0]))
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(provider_module, "_load_http_client", lambda: Client)
+    provider = KServeV2HttpPredictionProvider.connect(
+        _provider_spec(), _provider_transport(), timeout_seconds=2.0
+    )
+
+    try:
+        output = provider.predict(np.empty((0, 3), dtype=np.float64))
+        assert output.shape == (0, 1)
+        assert posts == []
+    finally:
+        provider.close()
+
+
 def test_connect_loads_one_client_negotiates_metadata_and_closes_idempotently(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

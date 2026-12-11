@@ -14,6 +14,7 @@ from trustyai_service.service.explainers.local.model_provider import (
 )
 from trustyai_service.service.explainers.local.transport_config import (
     get_transport_config,
+    is_url_allowed,
 )
 from trustyai_service.service.explainers.local.types import PredictionSource
 
@@ -363,6 +364,52 @@ def test_credential_bearing_header_requires_an_allowlist() -> None:
             headers={"x-api-key": "secret"},
             allowed_hosts=frozenset(),
         )
+
+
+def test_credential_transport_cannot_disable_tls_verification() -> None:
+    """Refuse credentials when TLS verification is disabled."""
+    with pytest.raises(ProviderConfigurationError, match="verification"):
+        HttpTransportConfig(
+            headers={"Authorization": "Bearer secret"},
+            allowed_hosts=frozenset({"model.example"}),
+            verify=False,
+        )
+
+
+def test_mtls_pair_cannot_disable_tls_verification() -> None:
+    """Refuse a client certificate paired with disabled verification."""
+    with pytest.raises(ProviderConfigurationError, match="verification"):
+        HttpTransportConfig(
+            headers={},
+            cert=("cert.pem", "key.pem"),
+            allowed_hosts=frozenset({"model.example"}),
+            verify=False,
+        )
+
+
+def test_verify_false_without_credentials_is_permitted() -> None:
+    """Keep verify=False available for private-CA testing without secrets."""
+    config = HttpTransportConfig(
+        headers={},
+        allowed_hosts=frozenset({"model.example"}),
+        verify=False,
+    )
+
+    assert config.verify is False
+
+
+def test_bare_host_allowlist_entry_allows_any_port() -> None:
+    """Pin the documented bare-host semantics: all ports are allowed."""
+    assert is_url_allowed("https://model.example:9999/v2/models/x", {"model.example"})
+    assert not is_url_allowed(
+        "https://other.example:443/v2/models/x", {"model.example"}
+    )
+    assert is_url_allowed(
+        "https://model.example:443/v2/models/x", {"model.example:443"}
+    )
+    assert not is_url_allowed(
+        "https://model.example:444/v2/models/x", {"model.example:443"}
+    )
 
 
 def test_malformed_credential_header_name_cannot_bypass_allowlist_requirement() -> None:

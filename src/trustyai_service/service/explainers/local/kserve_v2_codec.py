@@ -436,7 +436,11 @@ def _wire_values(values: np.ndarray, datatype: str) -> list[object]:
         return flattened.astype(np.bool_).tolist()
     if datatype.startswith(("INT", "UINT")):
         return flattened.astype(np.dtype(datatype.lower())).tolist()
-    return flattened.astype(np.float64).tolist()
+    converted = flattened.astype(np.float64)
+    # Values finite as longdouble/float128 can overflow float64 on the wire.
+    if not np.isfinite(converted).all():
+        _invalid_request("Model input values exceed the finite float64 range")
+    return converted.tolist()
 
 
 def encode_request(
