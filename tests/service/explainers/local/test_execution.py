@@ -23,6 +23,7 @@ from trustyai_service.service.explainers.local.model_provider import (
     ProviderInvalidRequestError,
     ProviderInvalidResponseError,
     ProviderUnavailableError,
+    ProviderUnsupportedModelError,
 )
 from trustyai_service.service.explainers.local.types import TaskType
 
@@ -66,14 +67,19 @@ def _transport() -> HttpTransportConfig:
 class _Provider:
     """Small synchronous provider recording calls and cleanup."""
 
-    def __init__(self, width: int = 2) -> None:
+    def __init__(
+        self,
+        width: int = 2,
+        *,
+        input_shape: tuple[int, ...] | None = None,
+    ) -> None:
         """Initialize metadata and call tracking."""
         self._metadata = PredictionMetadata(
             input_name="server-input",
             output_name="server-output",
             input_datatype="FP32",
             output_datatype="FP32",
-            input_shape=(-1, width),
+            input_shape=input_shape if input_shape is not None else (-1, width),
             output_shape=(-1, 1),
         )
         self.predict_calls = 0
@@ -249,6 +255,22 @@ def test_model_width_mismatch_closes_provider_before_inference(
     with pytest.raises(LocalDataError, match="feature width"):
         execution_module.create_prediction_execution(
             _spec(), data, time.monotonic() + 5, _transport()
+        )
+
+    assert provider.predict_calls == 0
+    assert provider.close_calls == 1
+
+
+def test_variable_one_dimensional_input_shape_is_unsupported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject `(-1,)` metadata instead of guessing a unit feature width."""
+    provider = _Provider(input_shape=(-1,))
+    _install_provider_import(monkeypatch, provider)
+
+    with pytest.raises(ProviderUnsupportedModelError, match="feature width"):
+        execution_module.create_prediction_execution(
+            _spec(), _data(), time.monotonic() + 5, _transport()
         )
 
     assert provider.predict_calls == 0

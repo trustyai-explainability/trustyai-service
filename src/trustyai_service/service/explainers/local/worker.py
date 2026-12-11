@@ -27,6 +27,7 @@ async def run_local_worker[T](function: Callable[[], T], duration: float) -> T:
     if not _WORKER_SLOTS.acquire(blocking=False):
         raise LocalWorkerCapacityError
 
+    task: asyncio.Task[T] | None = None
     try:
         task = asyncio.create_task(asyncio.to_thread(function))
 
@@ -42,6 +43,12 @@ async def run_local_worker[T](function: Callable[[], T], duration: float) -> T:
         bridge_task = asyncio.create_task(bridge())
     except BaseException:
         _WORKER_SLOTS.release()
+        if task is not None:
+            # Consume the thread's eventual exception so it cannot surface
+            # as an unobserved task failure; the slot is already released.
+            task.add_done_callback(
+                lambda done: done.exception() if not done.cancelled() else None,
+            )
         raise
     succeeded, result = await asyncio.wait_for(asyncio.shield(bridge_task), duration)
     if succeeded:
