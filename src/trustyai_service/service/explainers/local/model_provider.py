@@ -138,6 +138,24 @@ def _normalize_allowed_hosts(allowed_hosts: object) -> frozenset[str]:
         raise ProviderConfigurationError(msg) from exc
 
 
+def _reject_credentials_with_disabled_verification(
+    headers: object,
+    cert: object,
+    verify: object,
+) -> None:
+    """Refuse credential-bearing transports that disable TLS verification."""
+    if verify is not False:
+        return
+    header_names = headers if isinstance(headers, dict) else {}
+    credential_headers = any(
+        _normalize_transport_header_name(name) in _CREDENTIAL_HEADERS
+        for name in header_names
+    )
+    if credential_headers or cert is not None:
+        msg = "TLS verification cannot be disabled when transport credentials are configured"
+        raise ProviderConfigurationError(msg)
+
+
 def _reject_credentials_without_allowlist(
     headers: dict[str, str], allowed_hosts: frozenset[str]
 ) -> None:
@@ -313,6 +331,9 @@ class HttpTransportConfig:
                 )
                 raise ProviderConfigurationError(msg)
         _reject_credentials_without_allowlist(normalized_headers, normalized_hosts)
+        _reject_credentials_with_disabled_verification(
+            normalized_headers, self.cert, self.verify
+        )
 
         object.__setattr__(self, "headers", MappingProxyType(normalized_headers))
         object.__setattr__(self, "allowed_hosts", normalized_hosts)

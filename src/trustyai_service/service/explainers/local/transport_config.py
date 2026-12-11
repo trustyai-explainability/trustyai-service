@@ -161,7 +161,12 @@ def _url_authority(url: str) -> tuple[str, int] | None:
 
 
 def is_url_allowed(url: str, allowed_hosts: Iterable[str]) -> bool:
-    """Match only the URL authority against normalized host policy entries."""
+    """Match only the URL authority against normalized host policy entries.
+
+    A bare host entry (``example.com``) allows the host on **any** port;
+    an explicit ``host:port`` entry allows exactly that authority. Default
+    ports are not inferred for bare entries.
+    """
     authority = _url_authority(url)
     if authority is None:
         return False

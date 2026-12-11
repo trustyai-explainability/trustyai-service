@@ -1114,6 +1114,11 @@ def _read_stream_context(
                 if skip_cleanup:
                     if isinstance(context, _NonBlockingResponseCleanup):
                         context.close_nonblocking()
+                    # Plain contexts without non-blocking cleanup are
+                    # abandoned on failure, never closed: their close()
+                    # may block indefinitely and hang the worker thread.
+                    # Fallback clients must implement close_nonblocking()
+                    # to get bounded cleanup on body-read failure.
                 else:
                     _exit_stream_context(context, primary)
             except BaseException as cleanup_error:
@@ -1447,10 +1452,9 @@ class KServeV2HttpPredictionProvider(PredictionProvider):
         deadline = time.monotonic() + effective_timeout
 
         if values.shape[0] == 0:
-            codec.encode_request(
-                self._metadata, values, output_name=self._spec.output_name
-            )
-            _remaining_timeout(deadline)
+            # Nothing to send: fixed or dynamic shapes alike return an empty
+            # result without a model call. Do not "validate" an empty batch
+            # through encode_request; fixed rank-one shapes reject row 0.
             return np.empty((0, _output_width(self._metadata.output_shape)))
 
         batch_size = self._batch_size()
