@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib import import_module, util
 from numbers import Integral, Real
@@ -12,8 +13,10 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_BOOTSTRAP_SAMPLES = 50
-_BOOTSTRAP_CENTROID_CAP_FACTOR = 0.5
+_DEFAULT_BOOTSTRAP_SAMPLES = 10
+_CENTROID_CAP_FACTOR = 0.5
+_SHAP_WORKING_MATRIX_COUNT = 5
+_BACKGROUND_COPY_COUNT = 3
 _SHAP_ALLOCATION_BUDGET_BYTES = 512 * 1024 * 1024
 _FLOAT_BYTES = np.dtype(np.float64).itemsize
 _MATRIX_RANK = 2
@@ -27,7 +30,27 @@ _MAX_NUM_FEATURES_REGULARIZER = 100_000
 _MAX_NUM_FEATURES_TEXT = str(_MAX_NUM_FEATURES_REGULARIZER)
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
+
+
+@contextmanager
+def _seeded_global_rng(seed: int | None) -> Iterator[None]:
+    """Seed NumPy's legacy global RNG for the duration of one SHAP call.
+
+    KernelSHAP samples coalitions through ``np.random.{choice,permutation}``;
+    nothing in shap consumes ``SeedSequence``. Save and restore the global
+    state so concurrent callers do not observe or keep the seed.
+    """
+    if seed is None:
+        yield
+        return
+    # shap's coalition sampling reads NumPy's legacy global RNG only
+    state = np.random.get_state()  # noqa: NPY002
+    np.random.seed(int(seed))  # noqa: NPY002
+    try:
+        yield
+    finally:
+        np.random.set_state(state)  # noqa: NPY002
 
 
 def _optional_module_available(module_name: str) -> bool:
@@ -198,7 +221,10 @@ def _validate_inputs(
     if background_array.shape[1] != instance_array.shape[0]:
         msg = "background and instance feature widths must match"
         raise ValueError(msg)
-    if background_array.dtype.kind == "c" or instance_array.dtype.kind == "c":
+    if (
+        background_array.dtype.kind not in "biuf"
+        or instance_array.dtype.kind not in "biuf"
+    ):
         msg = "background and instance must be numeric arrays"
         raise TypeError(msg)
     if background_array.shape[1] == _EMPTY:
@@ -233,7 +259,7 @@ def _compute_n_centroids(background_length: int, n_samples: int) -> int:
     """Bound the k-means summary size for stable small backgrounds."""
     return min(
         n_samples,
-        max(1, int(background_length * _BOOTSTRAP_CENTROID_CAP_FACTOR)),
+        max(1, int(background_length * _CENTROID_CAP_FACTOR)),
     )
 
 
@@ -254,8 +280,21 @@ def _validate_allocation_budget(
     n_centroids = _compute_n_centroids(background_rows, n_samples)
     background_bytes = background_rows * feature_count * _FLOAT_BYTES
     centroid_bytes = n_centroids * feature_count * _FLOAT_BYTES
+    # np.tile'd synthetic coalition matrix (this is the term the old budget knew)
     synthetic_bytes = n_centroids * n_samples * feature_count * _FLOAT_BYTES
-    peak_bytes = synthetic_bytes + centroid_bytes + background_bytes + background_bytes
+    # KernelSHAP also holds, alongside the synthetic matrix: the coalition
+    # mask matrix, mask_aug (twice the rows), WX, and etmp. Measured against
+    # shap 0.52.0 _kernel.py, the working set is about five wide matrices.
+    shap_working_bytes = (
+        _SHAP_WORKING_MATRIX_COUNT * n_samples * feature_count * _FLOAT_BYTES
+    )
+    # shap.kmeans imputes a full copy of the background before clustering.
+    peak_bytes = (
+        synthetic_bytes
+        + shap_working_bytes
+        + centroid_bytes
+        + _BACKGROUND_COPY_COUNT * background_bytes
+    )
     if peak_bytes > _SHAP_ALLOCATION_BUDGET_BYTES:
         msg = "SHAP request exceeds the bounded memory allocation budget"
         raise SHAPAllocationError(msg)
@@ -322,6 +361,7 @@ def _compute_shap_result(  # noqa: PLR0913
     n_samples: int,
     link: str,
     l1_reg: str | float,
+    shap_seed: int | None,
 ) -> ShapExplanationResult:
     """Share point-computation logic between the public APIs."""
     background_array, instance_array = _validate_inputs(background, instance)
@@ -360,12 +400,13 @@ def _compute_shap_result(  # noqa: PLR0913
     if not callable(shap_values):
         raise SHAPUnavailableError
     try:
-        raw_values = shap_values(
-            instance_array.reshape(1, -1),
-            nsamples=sample_count,
-            l1_reg=regularizer,
-            silent=True,
-        )
+        with _seeded_global_rng(shap_seed):
+            raw_values = shap_values(
+                instance_array.reshape(1, -1),
+                nsamples=sample_count,
+                l1_reg=regularizer,
+                silent=True,
+            )
     except _PredictionFunctionError:
         raise
     except (AttributeError, TypeError) as exc:
@@ -393,6 +434,7 @@ def compute_shap_result(  # noqa: PLR0913
     n_samples: int,
     link: str,
     l1_reg: str | float,
+    seed: int | None = None,
 ) -> ShapExplanationResult:
     """Compute one KernelSHAP result using the supplied prediction callable."""
     try:
@@ -404,6 +446,7 @@ def compute_shap_result(  # noqa: PLR0913
             n_samples=n_samples,
             link=link,
             l1_reg=l1_reg,
+            shap_seed=seed,
         )
     except _PredictionFunctionError as exc:
         raise exc.original from None
@@ -461,6 +504,7 @@ def compute_confidence_intervals(  # noqa: PLR0913
             deadline_check()
         indexes = rng.integers(0, len(background_array), size=len(background_array))
         sample = background_array[indexes]
+        replicate_seed = int(rng.integers(0, 2**32 - 1))
         try:
             result = _compute_shap_result(
                 sample,
@@ -470,6 +514,7 @@ def compute_confidence_intervals(  # noqa: PLR0913
                 n_samples=sample_count,
                 link=selected_link,
                 l1_reg=regularizer,
+                shap_seed=replicate_seed,
             )
         except _PredictionFunctionError as exc:
             raise exc.original from None
@@ -479,7 +524,12 @@ def compute_confidence_intervals(  # noqa: PLR0913
         bootstrap_values.append(result.values)
 
     if not bootstrap_values:
-        return None, None
+        logger.warning(
+            "SHAP bootstrap produced no usable fits across %d replicate(s)",
+            bootstrap_count,
+        )
+        msg = "SHAP bootstrap produced no usable fits"
+        raise ValueError(msg)
 
     alpha = (1.0 - confidence_value) / 2.0
     values = np.asarray(bootstrap_values)
