@@ -38,6 +38,8 @@ _SORTED_IDS = "sorted_ids"
 _SORTED_ROWS = "sorted_rows"
 VERSION_ATTR = "version"
 DIRTY_ATTR = "dirty"
+FORMAT_VERSION_ATTR = "format_version"
+_FORMAT_VERSION = 1
 _REQUIRED = (
     f"{INDEX_GROUP}/{_IDS}",
     f"{INDEX_GROUP}/{_ROWS}",
@@ -63,7 +65,9 @@ def _decode(value: object) -> str:
 
 def index_exists(db: h5py.File) -> bool:
     """Return whether a usable index is present in this file."""
-    return all(name in db for name in _REQUIRED)
+    if not all(name in db for name in _REQUIRED):
+        return False
+    return db[INDEX_GROUP].attrs.get(FORMAT_VERSION_ATTR) == _FORMAT_VERSION
 
 
 def read_stats(db: h5py.File) -> IndexStats:
@@ -113,6 +117,7 @@ def _create(
         chunks=True,
     )
     group.attrs[VERSION_ATTR] = version
+    group.attrs[FORMAT_VERSION_ATTR] = _FORMAT_VERSION
     group.attrs[DIRTY_ATTR] = True
 
 
@@ -220,10 +225,15 @@ def _refresh_sorted(db: h5py.File) -> None:
         maxshape=(None,),
         chunks=True,
     )
-    group.attrs[DIRTY_ATTR] = False
+    # Only declare the view clean when it provably covers every arrival-order id;
+    # a partial refresh must leave the index dirty so readers rebuild it.
+    group.attrs[DIRTY_ATTR] = int(group[_SORTED_IDS].shape[0]) != int(
+        group[_IDS].shape[0]
+    )
 
 
-def _ensure_sorted(db: h5py.File) -> None:
+def ensure_sorted(db: h5py.File) -> None:
+    """Refresh the sorted view when dirty; callers must hold the dataset lock."""
     group = db[INDEX_GROUP]
     if (
         bool(group.attrs.get(DIRTY_ATTR, True))
@@ -236,7 +246,7 @@ def lookup(db: h5py.File, prediction_id: str) -> int | None:
     """Return the row index for a prediction id, or None when absent."""
     if not index_exists(db):
         return None
-    _ensure_sorted(db)
+    ensure_sorted(db)
     ids = db[f"{INDEX_GROUP}/{_SORTED_IDS}"]
     rows = db[f"{INDEX_GROUP}/{_SORTED_ROWS}"]
     low, high = 0, int(ids.shape[0])
@@ -263,7 +273,13 @@ def scan_lookup(db: h5py.File, prediction_id: str) -> int | None:
     ids = db[f"{INDEX_GROUP}/{_IDS}"]
     rows = db[f"{INDEX_GROUP}/{_ROWS}"]
     for position in range(int(ids.shape[0])):
-        if _decode(ids[position]) == prediction_id:
+        try:
+            decoded = _decode(ids[position])
+        except (UnicodeDecodeError, ValueError):
+            # A corrupt id means the index cannot serve this read; the caller
+            # falls back to scanning the raw metadata instead.
+            return None
+        if decoded == prediction_id:
             return int(rows[position])
     return None
 

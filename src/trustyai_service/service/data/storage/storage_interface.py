@@ -80,9 +80,14 @@ class StorageInterface(ABC):
     async def organic_tail(
         self, model_id: str, exclude_row: int | None, count: int
     ) -> list[int]:
-        """Return up to `count` newest organic row indices, excluding one row."""
+        """Return up to `count` newest organic row indices, excluding one row.
+
+        Backends without an index raise NotImplementedError so callers fall
+        back to the linear scan instead of silently serving an empty
+        background.
+        """
         del model_id, exclude_row, count
-        return []
+        raise NotImplementedError
 
     @abstractmethod
     async def read_data(
