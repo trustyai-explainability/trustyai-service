@@ -12,6 +12,7 @@ from .error_mapping import LocalDataError
 from .model_provider import (
     ProviderDeadlineError,
     ProviderInvalidRequestError,
+    ProviderUnsupportedModelError,
 )
 from .prediction_adapter import prediction_callable
 from .transport_config import get_transport_config
@@ -106,7 +107,14 @@ def _input_width(metadata: PredictionMetadata) -> int:
     if not metadata.input_shape:
         msg = "Model input metadata does not define a feature width"
         raise LocalDataError(msg)
-    width = 1 if metadata.input_shape == (-1,) else metadata.input_shape[-1]
+    if metadata.input_shape == (-1,):
+        msg = (
+            "Model input metadata uses a variable one-dimensional shape; "
+            "a feature width cannot be derived from `(-1,)`. Declare rank-two "
+            "`[-1, features]` metadata instead."
+        )
+        raise ProviderUnsupportedModelError(msg)
+    width = metadata.input_shape[-1]
     if width <= 0:
         msg = "Model input metadata does not define a feature width"
         raise LocalDataError(msg)
