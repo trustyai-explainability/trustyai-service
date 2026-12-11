@@ -96,7 +96,7 @@ def test_core_signatures_use_only_the_shared_callable_and_keyword_options() -> N
         assert (
             confidence_signature.parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
         )
-    assert confidence_signature.parameters["n_bootstrap"].default == 50
+    assert confidence_signature.parameters["n_bootstrap"].default == 10
     assert confidence_signature.parameters["seed"].default is inspect.Parameter.empty
 
 
@@ -557,7 +557,7 @@ def test_finiteness_is_checked_after_float_conversion_for_object_overflow() -> N
     background = np.asarray([["1e400"]], dtype=object)
     instance = np.asarray(["1"], dtype=object)
 
-    with pytest.raises(ValueError, match="finite"):
+    with pytest.raises(TypeError, match="numeric"):
         shap_core._validate_inputs(background, instance)
 
 
@@ -874,10 +874,10 @@ def test_bootstrap_skips_only_numpy_linear_algebra_degeneracy(
     np.testing.assert_array_equal(upper, [1.0, 2.0, 3.0])
 
 
-def test_all_numpy_linear_algebra_bootstrap_failures_return_empty_intervals(
+def test_all_numpy_linear_algebra_bootstrap_failures_fail_loudly(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Only all-numerical bootstrap degeneracy may produce empty intervals."""
+    """Raise instead of silently omitting intervals when every solve is singular."""
     error = "singular solve"
 
     def degenerate_compute(
@@ -889,21 +889,19 @@ def test_all_numpy_linear_algebra_bootstrap_failures_return_empty_intervals(
     monkeypatch.setattr(shap_core, "_compute_shap_result", degenerate_compute)
     background, instance = _background_and_instance()
 
-    lower, upper = compute_confidence_intervals(
-        background,
-        instance,
-        _regression_predict,
-        instance_prediction=1.0,
-        n_samples=10,
-        link="identity",
-        l1_reg="bic",
-        confidence=0.9,
-        n_bootstrap=2,
-        seed=1,
-    )
-
-    assert lower is None
-    assert upper is None
+    with pytest.raises(ValueError, match="no usable fits"):
+        compute_confidence_intervals(
+            background,
+            instance,
+            _regression_predict,
+            instance_prediction=1.0,
+            n_samples=10,
+            link="identity",
+            l1_reg="bic",
+            confidence=0.9,
+            n_bootstrap=2,
+            seed=1,
+        )
 
 
 def test_malformed_shap_result_is_not_treated_as_bootstrap_degeneracy(
@@ -1078,4 +1076,50 @@ def test_incompatible_shap_constructor_api_is_normalized(
             n_samples=10,
             link="identity",
             l1_reg="bic",
+        )
+
+
+def test_seeded_shap_result_is_bit_identical_across_calls() -> None:
+    """The request seed controls SHAP's coalition sampling, not only the bootstrap."""
+    background, instance = _background_and_instance()
+    prediction = float(_regression_predict(instance.reshape(1, -1))[0])
+
+    first = compute_shap_result(
+        background,
+        instance,
+        _regression_predict,
+        instance_prediction=prediction,
+        n_samples=12,
+        link="identity",
+        l1_reg="bic",
+        seed=7,
+    )
+    second = compute_shap_result(
+        background,
+        instance,
+        _regression_predict,
+        instance_prediction=prediction,
+        n_samples=12,
+        link="identity",
+        l1_reg="bic",
+        seed=7,
+    )
+
+    np.testing.assert_array_equal(first.values, second.values)
+
+
+def test_allocation_budget_rejects_the_wide_coalition_worst_case() -> None:
+    """A small background with a wide feature count cannot slip under 512 MiB."""
+    with pytest.raises(SHAPAllocationError, match="memory allocation budget"):
+        shap_core._validate_allocation_budget(2, 640, 100_000)
+    # A narrow feature count still fits the same sample budget.
+    assert shap_core._validate_allocation_budget(2, 8, 100_000) == 1
+
+
+def test_validate_inputs_rejects_non_numeric_arrays() -> None:
+    """Numeric strings are rejected instead of being silently coerced."""
+    with pytest.raises(TypeError, match="numeric"):
+        shap_core._validate_inputs(
+            np.asarray([["1.5", "2.0"]]),
+            np.asarray(["1.5", "2.0"]),
         )
