@@ -3,7 +3,6 @@
 Generated explanation rows are sent to the outbound KServe V2 provider.
 """
 
-import asyncio
 import logging
 import time
 from collections.abc import Callable
@@ -11,7 +10,7 @@ from dataclasses import dataclass
 from http import HTTPStatus
 
 import numpy as np
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StrictInt
 
 from trustyai_service.core.explainers.local.lime import (
@@ -19,6 +18,7 @@ from trustyai_service.core.explainers.local.lime import (
     LIMEAllocationError,
     LIMEExplanationResult,
     LIMEUnavailableError,
+    _validate_allocation_budget,
     compute_lime_confidence_intervals,
     compute_lime_explanation,
     create_lime_explainer,
@@ -29,13 +29,24 @@ from trustyai_service.endpoints.explainers.local_models import (
 )
 from trustyai_service.service.data.local_explanation import (
     LocalExplanationData,
-    load_local_explanation_data,
+)
+from trustyai_service.service.explainers.local.endpoint_runtime import (
+    BINARY_CLASS_COUNT,
+    CLASS_INDEX_INVALID_DETAIL,
+    CLASS_INDEX_TASK_DETAIL,
+    WIDER_CLASS_DETAIL,
+    find_constant_columns,
+    load_explanation_data,
+    log_failure,
+    map_algorithm_error,
+    provider_observability,
+    raise_http_error,
+)
+from trustyai_service.service.explainers.local.endpoint_runtime import (
+    remaining_before_deadline as _remaining,
 )
 from trustyai_service.service.explainers.local.error_mapping import (
-    ErrorResponse,
     LocalDataError,
-    LocalDataNotFoundError,
-    map_error,
 )
 from trustyai_service.service.explainers.local.execution import (
     LocalExecutionSpec,
@@ -43,9 +54,7 @@ from trustyai_service.service.explainers.local.execution import (
     create_prediction_execution,
 )
 from trustyai_service.service.explainers.local.model_provider import (
-    ProviderDeadlineError,
     ProviderInvalidRequestError,
-    ProviderRequestLimitError,
 )
 from trustyai_service.service.explainers.local.observability import (
     LocalExplanationObservability,
@@ -56,20 +65,7 @@ from trustyai_service.service.explainers.local.worker import run_local_worker
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-_MISSING_DATA_DETAIL = "Local explanation data was not found"
-_LOADER_MISSING_DATA_DETAIL = "No stored data exists for the requested model"
-_CLASS_INDEX_TASK_DETAIL = "class_index is only valid for classification"
-_CLASS_INDEX_INVALID_DETAIL = "class_index is invalid for model output"
-_WIDER_CLASS_DETAIL = "class_index is required for wider classification output"
-_LIME_ALLOCATION_DETAIL = (
-    "LIME request exceeds the memory budget; reduce num_samples or n_training_rows"
-)
-_BINARY_CLASS_COUNT = 2
-_LOADER_DATA_ERROR_PREFIXES = (
-    "No organic background data",
-    "Prediction ID ",
-    "Stored ",
-)
+_LIME_ALLOCATION_DETAIL = "LIME request exceeds the memory budget; reduce num_samples"
 
 
 class LimeExplainerConfig(BaseModel):
@@ -149,56 +145,6 @@ class _LIMEWorkerResult:
     inference_batch_count: int | None
 
 
-def _remaining(deadline: float) -> float:
-    """Return the positive duration remaining before one monotonic deadline."""
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise ProviderDeadlineError
-    return remaining
-
-
-def _is_loader_data_error(error: ValueError) -> bool:
-    """Recognize plain semantic errors emitted by the shared loader."""
-    message = str(error)
-    return message.startswith(_LOADER_DATA_ERROR_PREFIXES)
-
-
-async def _load_data(
-    model: LocalExplanationModelConfig,
-    request: LimeExplanationRequest,
-    config: LimeExplainerConfig,
-    deadline: float,
-) -> LocalExplanationData:
-    """Load stored explanation data on the request event loop.
-
-    Storage backends keep loop-bound asyncio locks, so the load must run on the
-    endpoint loop rather than inside the worker thread.
-    """
-    try:
-        return await asyncio.wait_for(
-            load_local_explanation_data(
-                model.model_name,
-                request.predictionId,
-                config.n_training_rows,
-            ),
-            timeout=_remaining(deadline),
-        )
-    except TimeoutError as exc:
-        raise ProviderDeadlineError from exc
-    except LocalDataNotFoundError:
-        raise
-    except LocalDataError:
-        raise
-    except LookupError as exc:
-        if type(exc) is not LookupError or str(exc) != _LOADER_MISSING_DATA_DETAIL:
-            raise
-        raise LocalDataNotFoundError(_MISSING_DATA_DETAIL) from exc
-    except ValueError as exc:
-        if not _is_loader_data_error(exc):
-            raise
-        raise LocalDataError(str(exc)) from exc
-
-
 def _prediction_output(
     prediction: np.ndarray,
     task: TaskType,
@@ -209,6 +155,18 @@ def _prediction_output(
     return float(prediction.reshape(-1)[0])
 
 
+def _output_width(execution: PredictionExecution) -> int | None:
+    """Return the negotiated flat output width, or None when unknowable."""
+    metadata = getattr(execution, "metadata", None)
+    shape = tuple(getattr(metadata, "output_shape", None) or ())
+    if not shape:
+        return None
+    if len(shape) == 1:
+        return 1 if shape[0] == -1 else (shape[0] if shape[0] > 0 else None)
+    width = shape[-1]
+    return width if isinstance(width, int) and width > 0 else None
+
+
 def _select_class_index(
     prediction: np.ndarray,
     task: TaskType,
@@ -217,14 +175,14 @@ def _select_class_index(
     """Default binary output to class 1 and require selectors for wider output."""
     if task is not TaskType.CLASSIFICATION:
         if requested is not None:
-            raise ProviderInvalidRequestError(_CLASS_INDEX_TASK_DETAIL)
+            raise ProviderInvalidRequestError(CLASS_INDEX_TASK_DETAIL)
         return None
     width = prediction.shape[1]
-    if requested is None and width != _BINARY_CLASS_COUNT:
-        raise ProviderInvalidRequestError(_WIDER_CLASS_DETAIL)
-    selected = _BINARY_CLASS_COUNT - 1 if requested is None else requested
+    if requested is None and width != BINARY_CLASS_COUNT:
+        raise ProviderInvalidRequestError(WIDER_CLASS_DETAIL)
+    selected = BINARY_CLASS_COUNT - 1 if requested is None else requested
     if not 0 <= selected < width:
-        raise ProviderInvalidRequestError(_CLASS_INDEX_INVALID_DETAIL)
+        raise ProviderInvalidRequestError(CLASS_INDEX_INVALID_DETAIL)
     return selected
 
 
@@ -241,26 +199,6 @@ def _deadline_guarded_predict(
         return result
 
     return guarded_predict
-
-
-def _provider_observability(
-    execution: PredictionExecution,
-) -> tuple[float | None, int | None]:
-    """Read existing provider counters without expanding the provider contract."""
-    provider = execution.provider
-    latency = getattr(provider, "provider_latency", None)
-    provider_latency = (
-        float(latency)
-        if isinstance(latency, (int, float)) and not isinstance(latency, bool)
-        else None
-    )
-    batch_count = getattr(provider, "inference_batch_count", None)
-    inference_batch_count = (
-        int(batch_count)
-        if isinstance(batch_count, int) and not isinstance(batch_count, bool)
-        else None
-    )
-    return provider_latency, inference_batch_count
 
 
 def _worker(
@@ -288,6 +226,13 @@ def _worker(
             None,
         )
         _remaining(deadline)
+        output_width = _output_width(execution)
+        if output_width is not None:
+            _validate_allocation_budget(
+                data.instance.astype(float),
+                config.num_samples,
+                prediction_width=output_width,
+            )
 
         predict_fn = _deadline_guarded_predict(execution.predict_fn, deadline)
         instance_prediction = predict_fn(data.instance.reshape(1, -1))
@@ -335,7 +280,7 @@ def _worker(
             _remaining(deadline)
         prediction_output = _prediction_output(instance_prediction, model.task)
         _remaining(deadline)
-        provider_latency, inference_batch_count = _provider_observability(execution)
+        provider_latency, inference_batch_count = provider_observability(execution)
         return _LIMEWorkerResult(
             result=explanation,
             lower_bounds=lower_bounds,
@@ -353,57 +298,33 @@ def _worker(
             execution.close()
 
 
-def _raise_http_error(error: Exception) -> None:
-    """Raise one safe FastAPI error produced by the shared endpoint mapper."""
-    mapped: ErrorResponse = map_error(error)
-    raise HTTPException(
-        status_code=mapped.status_code,
-        detail=mapped.as_http_detail(),
-    ) from error
-
-
-def _map_algorithm_error(error: Exception) -> Exception:
-    """Translate bounded core resource failures to the endpoint error contract."""
-    if isinstance(error, LIMEAllocationError):
-        return ProviderRequestLimitError(_LIME_ALLOCATION_DETAIL)
-    return error
-
-
 def _validate_lime_request(
     model: LocalExplanationModelConfig,
     config: LimeExplainerConfig,
 ) -> None:
     """Validate semantic model and LIME options before starting the worker."""
     if model.task is TaskType.REGRESSION and config.class_index is not None:
-        raise ProviderInvalidRequestError(_CLASS_INDEX_TASK_DETAIL)
+        raise ProviderInvalidRequestError(CLASS_INDEX_TASK_DETAIL)
 
 
-def _log_failure(
-    *,
-    model: LocalExplanationModelConfig,
-    request: LimeExplanationRequest,
-    error: Exception,
-    started: float,
-    observability: LocalExplanationObservability,
+def _validate_lime_background(
+    data: LocalExplanationData,
+    config: LimeExplainerConfig,
 ) -> None:
-    """Write safe structured failure fields without exception or payload details."""
-    observability.capture(error)
-    mapped = map_error(error)
-    logger.warning(
-        "local_explanation_failed",
-        extra={
-            "explainer": "LIME",
-            "model_name": model.model_name,
-            "model_version": model.model_version,
-            "prediction_id": request.predictionId,
-            "task": model.task.value,
-            "final_status": mapped.status_code,
-            "error_code": mapped.code,
-            "latency_seconds": time.monotonic() - started,
-            "provider_latency": observability.provider_latency,
-            "inference_batch_count": observability.inference_batch_count,
-        },
-    )
+    """Reject numerical dead-ends before any provider or worker traffic."""
+    constant = find_constant_columns(data.background, data.feature_names)
+    if constant:
+        logger.warning(
+            "local_explanation_rejected_constant_background_columns",
+            extra={
+                "explainer": "LIME",
+                "constant_columns": constant[:20],
+                "constant_column_count": len(constant),
+            },
+        )
+        msg = "Stored background contains constant columns: " + ", ".join(constant)
+        raise LocalDataError(msg)
+    _validate_allocation_budget(data.instance.astype(float), config.num_samples)
 
 
 @router.post(routes.EXPLAINER_LOCAL_LIME)
@@ -421,45 +342,65 @@ async def local_lime_explanation(
     observability = LocalExplanationObservability()
     if not _LIME_AVAILABLE:
         error = LIMEUnavailableError()
-        _log_failure(
+        log_failure(
+            explainer="LIME",
             model=model,
-            request=request,
+            prediction_id=request.predictionId,
+            task=model.task.value,
             error=error,
             started=started,
             observability=observability,
         )
-        _raise_http_error(error)
+        raise_http_error(error)
 
     try:
         _validate_lime_request(model, config)
     except Exception as exc:  # noqa: BLE001
-        error = _map_algorithm_error(exc)
-        _log_failure(
+        error = map_algorithm_error(
+            exc,
+            allocation_error_type=LIMEAllocationError,
+            allocation_detail=_LIME_ALLOCATION_DETAIL,
+        )
+        log_failure(
+            explainer="LIME",
             model=model,
-            request=request,
+            prediction_id=request.predictionId,
+            task=model.task.value,
             error=error,
             started=started,
             observability=observability,
         )
-        _raise_http_error(error)
+        raise_http_error(error)
 
     deadline = started + config.timeout
     try:
-        data = await _load_data(model, request, config, deadline)
+        data = await load_explanation_data(
+            model,
+            prediction_id=request.predictionId,
+            n_training_rows=config.n_training_rows,
+            deadline=deadline,
+        )
+        _validate_lime_background(data, config)
         worker_result = await run_local_worker(
             lambda: _worker(data, model, config, deadline, observability),
             _remaining(deadline),
         )
     except Exception as exc:  # noqa: BLE001
-        error = _map_algorithm_error(exc)
-        _log_failure(
+        error = map_algorithm_error(
+            exc,
+            allocation_error_type=LIMEAllocationError,
+            allocation_detail=_LIME_ALLOCATION_DETAIL,
+        )
+        log_failure(
+            explainer="LIME",
             model=model,
-            request=request,
+            prediction_id=request.predictionId,
+            task=model.task.value,
             error=error,
             started=started,
             observability=observability,
         )
-        _raise_http_error(error)
+        raise_http_error(error)
 
     result = worker_result.result
     lower_bounds = worker_result.lower_bounds
