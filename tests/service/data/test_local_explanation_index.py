@@ -119,9 +119,11 @@ def test_index_path_raises_for_unknown_prediction(
         _load(storage, "does-not-exist")
 
 
-def test_scan_mode_is_still_the_default() -> None:
+def test_scan_mode_is_still_the_default(monkeypatch: pytest.MonkeyPatch) -> None:
     """The read path stays on scanning unless the flag says otherwise."""
-    assert feature_flags.EXPLAINER_INDEX_MODE == "scan"
+    monkeypatch.delenv("TRUSTYAI_EXPLAINER_INDEX", raising=False)
+
+    assert feature_flags._index_mode() == "scan"
 
 
 def test_backend_without_index_falls_back_to_scan(
@@ -213,3 +215,145 @@ def test_index_path_without_organic_background_matches_scan(
 
     with pytest.raises(LocalDataNotFoundError):
         _load(storage, "only-target")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["index", "shadow"])
+async def test_index_path_serves_serialized_rows_via_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Serialized (is_bytes) input data falls back to the scan path, both modes."""
+    storage = PVCStorage(data_directory=str(tmp_path), data_file="loader.hdf5")
+    # Object-dtype cells serialize to gzip blobs; the scan path rejects them
+    # with its typed data error. The index path must do the same, never serve
+    # raw blobs as features.
+    inputs = np.array(
+        [
+            ["1.5", "2.0"],
+            ["3.0", "4.0"],
+            ["5.0", "6.0"],
+            ["7.0", "8.0"],
+            ["9.0", "10.0"],
+        ],
+        dtype=object,
+    )
+    await storage.write_data(f"{MODEL}{INPUT_SUFFIX}", inputs, FEATURES)
+    metadata = [
+        [f"pred-{position}", "2026-01-01T00:00:00", float(position), []]
+        for position in range(5)
+    ]
+    await storage.write_data(
+        f"{MODEL}{METADATA_SUFFIX}", np.array(metadata, dtype=object), METADATA_COLUMNS
+    )
+    await storage.rebuild_explainer_index(MODEL)
+
+    monkeypatch.setattr(feature_flags, "EXPLAINER_INDEX_MODE", mode)
+    with pytest.raises(LocalDataError):
+        await loader_module.load_local_explanation_data(
+            MODEL, "pred-2", BACKGROUND, storage_interface=storage
+        )
+
+
+@pytest.mark.asyncio
+async def test_index_path_duplicates_match_scan_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A duplicate prediction id falls back to the scan, which rejects it."""
+    storage = PVCStorage(data_directory=str(tmp_path), data_file="loader.hdf5")
+    inputs = np.arange(5 * len(FEATURES), dtype=np.float64).reshape(5, len(FEATURES))
+    await storage.write_data(f"{MODEL}{INPUT_SUFFIX}", inputs, FEATURES)
+    metadata = [
+        [
+            f"pred-{position}" if position < 4 else "pred-0",
+            "2026-01-01T00:00:00",
+            float(position),
+            [],
+        ]
+        for position in range(5)
+    ]
+    await storage.write_data(
+        f"{MODEL}{METADATA_SUFFIX}", np.array(metadata, dtype=object), METADATA_COLUMNS
+    )
+    await storage.rebuild_explainer_index(MODEL)
+
+    monkeypatch.setattr(feature_flags, "EXPLAINER_INDEX_MODE", "index")
+    with pytest.raises(LocalDataError):
+        await loader_module.load_local_explanation_data(
+            MODEL, "pred-0", BACKGROUND, storage_interface=storage
+        )
+
+
+@pytest.mark.asyncio
+async def test_index_and_scan_agree_on_legacy_and_comma_tags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Legacy 'synthetic' tags are synthetic everywhere; comma strings are organic."""
+    storage = PVCStorage(data_directory=str(tmp_path), data_file="loader.hdf5")
+    inputs = np.arange(5 * len(FEATURES), dtype=np.float64).reshape(5, len(FEATURES))
+    await storage.write_data(f"{MODEL}{INPUT_SUFFIX}", inputs, FEATURES)
+    metadata = [
+        ["pred-0", "2026-01-01T00:00:00", 0.0, ["synthetic"]],
+        ["pred-1", "2026-01-01T00:00:01", 1.0, [f"{SYNTHETIC_TAG},extra"]],
+        ["pred-2", "2026-01-01T00:00:02", 2.0, []],
+        ["pred-3", "2026-01-01T00:00:03", 3.0, [SYNTHETIC_TAG]],
+        ["pred-4", "2026-01-01T00:00:04", 4.0, []],
+    ]
+    await storage.write_data(
+        f"{MODEL}{METADATA_SUFFIX}", np.array(metadata, dtype=object), METADATA_COLUMNS
+    )
+    await storage.rebuild_explainer_index(MODEL)
+
+    monkeypatch.setattr(feature_flags, "EXPLAINER_INDEX_MODE", "scan")
+    scanned = await loader_module.load_local_explanation_data(
+        MODEL, "pred-2", BACKGROUND, storage_interface=storage
+    )
+    monkeypatch.setattr(feature_flags, "EXPLAINER_INDEX_MODE", "index")
+    indexed = await loader_module.load_local_explanation_data(
+        MODEL, "pred-2", BACKGROUND, storage_interface=storage
+    )
+
+    assert np.array_equal(indexed.background, scanned.background)
+    # rows 0 and 3 are synthetic in both paths; row 1 (comma string) is organic
+    assert [float(v) for v in indexed.background[:, 0]] == [2.0, 8.0]
+
+
+def test_index_path_missing_aliases_falls_back_to_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Missing feature aliases defer to the scan path's typed data error."""
+    storage, prediction_id = asyncio.run(_seeded_storage(tmp_path))
+    monkeypatch.setattr(feature_flags, "EXPLAINER_INDEX_MODE", "index")
+
+    allocated = storage.allocate_valid_dataset_name(f"{MODEL}{INPUT_SUFFIX}")
+    with pvc_module.H5PYContext(storage, f"{MODEL}{INPUT_SUFFIX}", "a") as db:
+        del db[allocated].attrs["column_names"]
+
+    with pytest.raises(LocalDataError):
+        _load(storage, prediction_id)
+
+
+@pytest.mark.asyncio
+async def test_index_path_non_finite_input_matches_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Non-finite inputs are rejected, not silently served, on the index path."""
+    storage = PVCStorage(data_directory=str(tmp_path), data_file="loader.hdf5")
+    inputs = np.arange(5 * len(FEATURES), dtype=np.float64).reshape(5, len(FEATURES))
+    inputs[2, 0] = np.nan
+    await storage.write_data(f"{MODEL}{INPUT_SUFFIX}", inputs, FEATURES)
+    metadata = [
+        [f"pred-{position}", "2026-01-01T00:00:00", float(position), []]
+        for position in range(5)
+    ]
+    await storage.write_data(
+        f"{MODEL}{METADATA_SUFFIX}", np.array(metadata, dtype=object), METADATA_COLUMNS
+    )
+    prediction_id = "pred-2"
+    await storage.rebuild_explainer_index(MODEL)
+
+    for mode in ("index", "scan"):
+        monkeypatch.setattr(feature_flags, "EXPLAINER_INDEX_MODE", mode)
+        with pytest.raises(LocalDataError):
+            await loader_module.load_local_explanation_data(
+                MODEL, prediction_id, BACKGROUND, storage_interface=storage
+            )
