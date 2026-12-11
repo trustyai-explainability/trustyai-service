@@ -114,9 +114,11 @@ class LIMEFeatureAttribution(BaseModel):
 class LIMEExplanationResponse(BaseModel):
     """Serialized local LIME explanation with distinct raw and local values.
 
-    ``prediction_output`` is the raw selected deployed-model output. In contrast,
-    ``local_prediction`` is the local linear model value for the explained
-    class and must not be interpreted as the deployed model prediction.
+    ``prediction_output`` is the raw deployed-model output for the explained
+    instance (a vector for classification, a scalar for regression). In
+    contrast, ``local_prediction`` is the local linear model value for the
+    explained class and must not be interpreted as the deployed model
+    prediction.
     """
 
     prediction_id: str
