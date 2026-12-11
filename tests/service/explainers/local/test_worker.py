@@ -123,7 +123,8 @@ async def test_queue_absorbs_a_burst_instead_of_rejecting(
     order: list[str] = []
 
     def slow() -> str:
-        release.set()
+        # Blocks until released; the caller-visible result differs.
+        release.wait(5.0)
         order.append("slow")
         return "slow"
 
@@ -131,10 +132,13 @@ async def test_queue_absorbs_a_burst_instead_of_rejecting(
         order.append("fast")
         return "fast"
 
-    first = asyncio.create_task(run_local_worker(slow, 2.0))
-    await asyncio.to_thread(release.wait, 1.0)
+    first = asyncio.create_task(run_local_worker(slow, 5.0))
     second = asyncio.create_task(run_local_worker(fast, 2.0))
     await asyncio.sleep(0.05)
+    # With capacity 1 and the first thread holding its slot, the second call
+    # must park in the queue; it cannot complete while the first holds the slot.
+    assert not second.done()
+    release.set()
     assert await first == "slow"
     assert await second == "fast"
     assert order == ["slow", "fast"]
