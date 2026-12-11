@@ -156,12 +156,34 @@ def _feature_limit(explainer: object, num_features: int) -> int:
     return min(num_features, feature_count)
 
 
-def _validate_allocation_budget(instance: np.ndarray, sample_count: int) -> None:
-    """Reject dense LIME neighborhoods whose estimated peak exceeds the budget."""
+_PREDICTION_OUTPUT_MATRIX_COUNT = 2  # yss plus the provider's transient concat copy
+
+
+def _validate_allocation_budget(
+    instance: np.ndarray,
+    sample_count: int,
+    *,
+    prediction_width: int | None = None,
+) -> None:
+    """Reject dense LIME neighborhoods whose estimated peak exceeds the budget.
+
+    The budget covers the three dense neighborhood arrays, and, when the
+    caller knows the negotiated output width, the prediction-output matrix
+    LIME fits on (plus the provider's transient concatenate copy). Callers
+    that have not yet negotiated the model contract pass ``None`` and get the
+    neighborhood-only estimate.
+    """
     feature_count = int(np.asarray(instance).size)
     estimated_bytes = (
         _DENSE_NEIGHBORHOOD_ARRAY_COUNT * sample_count * feature_count * _FLOAT_BYTES
     )
+    if prediction_width is not None:
+        estimated_bytes += (
+            _PREDICTION_OUTPUT_MATRIX_COUNT
+            * sample_count
+            * prediction_width
+            * _FLOAT_BYTES
+        )
     if estimated_bytes > _LIME_ALLOCATION_BUDGET_BYTES:
         msg = "LIME request exceeds the bounded memory allocation budget"
         raise LIMEAllocationError(msg)
@@ -356,7 +378,7 @@ def compute_lime_confidence_intervals(  # noqa: PLR0913
     num_samples: int,
     num_features: int,
     confidence: float,
-    n_bootstrap: int = 50,
+    n_bootstrap: int = 10,
     seed: int | None,
     label: int | None,
     deadline_check: Callable[[], float] | None = None,
@@ -412,7 +434,12 @@ def compute_lime_confidence_intervals(  # noqa: PLR0913
         successful += 1
 
     if not successful:
-        return LIMEConfidenceIntervalResult(None, None)
+        logger.warning(
+            "LIME bootstrap produced no usable fits across %d replicate(s)",
+            bootstrap_count,
+        )
+        msg = "LIME bootstrap produced no usable fits"
+        raise ValueError(msg)
 
     alpha = (1.0 - confidence_value) / 2.0
     lower_bounds = {

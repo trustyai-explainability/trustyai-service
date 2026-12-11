@@ -26,6 +26,7 @@ from trustyai_service.service.data import local_explanation as data_module
 from trustyai_service.service.data.local_explanation import (
     LocalExplanationData,
 )
+from trustyai_service.service.explainers.local import endpoint_runtime
 from trustyai_service.service.explainers.local.error_mapping import (
     LocalDataError,
     LocalDataNotFoundError,
@@ -197,7 +198,7 @@ def _install_successful_worker(
         return await asyncio.to_thread(function)
 
     monkeypatch.setattr(local_lime, "_LIME_AVAILABLE", True)
-    monkeypatch.setattr(local_lime, "load_local_explanation_data", load_data)
+    monkeypatch.setattr(endpoint_runtime, "load_local_explanation_data", load_data)
     monkeypatch.setattr(local_lime, "create_prediction_execution", create_execution)
     monkeypatch.setattr(local_lime, "create_lime_explainer", create_explainer)
     monkeypatch.setattr(local_lime, "compute_lime_explanation", compute_explanation)
@@ -304,6 +305,62 @@ def test_non_finite_core_result_is_not_serialized(
     assert response.json()["detail"]["code"] == "execution_failed"
 
 
+def test_over_budget_request_is_rejected_before_provider_traffic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject an oversized request with 400 before the model is contacted."""
+    execution = _FakeExecution()
+    rng = np.random.default_rng(0)
+    data = LocalExplanationData(
+        model_id="model",
+        prediction_id="target",
+        instance=np.zeros(1000),
+        feature_names=[f"f{i}" for i in range(1000)],
+        background=rng.normal(size=(4, 1000)),
+    )
+    _install_successful_worker(monkeypatch, execution=execution, data=data)
+
+    execution_called: list[bool] = []
+
+    def execution_spy(*_args: object, **_kwargs: object) -> _FakeExecution:
+        """Record an unexpected provider setup."""
+        execution_called.append(True)
+        return execution
+
+    monkeypatch.setattr(local_lime, "create_prediction_execution", execution_spy)
+    response = TestClient(_app()).post(
+        "/explainers/local/lime",
+        json=_payload(explainer={"num_samples": 100_000, "confidence": 1.0}),
+    )
+
+    assert response.status_code == HTTPStatus.BAD_REQUEST
+    assert response.json()["detail"]["code"] == "invalid_request"
+    assert execution_called == []
+
+
+def test_constant_background_columns_are_rejected_with_400(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Surface a deterministic data defect instead of poisoned LIME fits."""
+    execution = _FakeExecution()
+    data = LocalExplanationData(
+        model_id="model",
+        prediction_id="target",
+        instance=np.asarray([2.0, 2.0]),
+        feature_names=["f0", "f1"],
+        background=np.asarray([[0.0, 1.0], [0.0, 1.0]]),
+    )
+    _install_successful_worker(monkeypatch, execution=execution, data=data)
+
+    response = TestClient(_app()).post(
+        "/explainers/local/lime",
+        json=_payload(explainer={"confidence": 1.0}),
+    )
+
+    assert response.status_code == HTTPStatus.BAD_REQUEST
+    assert response.json()["detail"]["code"] == "data_invalid"
+
+
 def test_lime_allocation_guard_maps_to_invalid_request(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -324,7 +381,7 @@ def test_lime_allocation_guard_maps_to_invalid_request(
     assert response.status_code == HTTPStatus.BAD_REQUEST
     assert response.json()["detail"] == {
         "code": "invalid_request",
-        "message": "LIME request exceeds the memory budget; reduce num_samples or n_training_rows",
+        "message": "LIME request exceeds the memory budget; reduce num_samples",
     }
 
 
@@ -618,7 +675,7 @@ def test_typed_failures_use_shared_safe_error_mapping(
         """Raise the configured provider error inside the worker."""
         raise error
 
-    monkeypatch.setattr(local_lime, "load_local_explanation_data", load_data)
+    monkeypatch.setattr(endpoint_runtime, "load_local_explanation_data", load_data)
     monkeypatch.setattr(local_lime, "create_prediction_execution", fail_execution)
 
     async def run_worker(function: Callable[[], object], _duration: float) -> object:
@@ -646,7 +703,7 @@ def test_missing_background_is_not_found_and_unavailable_lime_is_service_unavail
         message = "No organic background data is available"
         raise LocalDataNotFoundError(message)
 
-    monkeypatch.setattr(local_lime, "load_local_explanation_data", no_background)
+    monkeypatch.setattr(endpoint_runtime, "load_local_explanation_data", no_background)
     response = TestClient(_app()).post(
         "/explainers/local/lime", json=_payload(explainer={"confidence": 1.0})
     )
@@ -676,7 +733,7 @@ def test_missing_output_dataset_does_not_prevent_model_explanation(
     monkeypatch.setattr(storage, "dataset_exists", dataset_exists)
     monkeypatch.setattr(data_module, "get_global_storage_interface", lambda: storage)
     monkeypatch.setattr(
-        local_lime,
+        endpoint_runtime,
         "load_local_explanation_data",
         data_module.load_local_explanation_data,
     )
@@ -717,7 +774,7 @@ def test_lime_failure_log_is_structured_and_safe(
         raise error
 
     monkeypatch.setattr(local_lime, "_LIME_AVAILABLE", True)
-    monkeypatch.setattr(local_lime, "load_local_explanation_data", load_data)
+    monkeypatch.setattr(endpoint_runtime, "load_local_explanation_data", load_data)
     monkeypatch.setattr(local_lime, "create_prediction_execution", create_execution)
     monkeypatch.setattr(local_lime, "create_lime_explainer", create_explainer)
     monkeypatch.setattr(local_lime, "compute_lime_explanation", fail_explanation)
@@ -760,7 +817,9 @@ def test_untyped_loader_failure_remains_an_internal_error(
         message = "private backend failure"
         raise ValueError(message)
 
-    monkeypatch.setattr(local_lime, "load_local_explanation_data", backend_failure)
+    monkeypatch.setattr(
+        endpoint_runtime, "load_local_explanation_data", backend_failure
+    )
     response = TestClient(_app()).post(
         "/explainers/local/lime",
         json=_payload(explainer={"confidence": 1.0}),
@@ -787,7 +846,9 @@ def test_unexpected_storage_lookup_failure_remains_an_internal_error(
         """Represent an unexpected lookup failure from a storage backend."""
         raise error
 
-    monkeypatch.setattr(local_lime, "load_local_explanation_data", backend_failure)
+    monkeypatch.setattr(
+        endpoint_runtime, "load_local_explanation_data", backend_failure
+    )
     response = TestClient(_app()).post(
         "/explainers/local/lime", json=_payload(explainer={"confidence": 1.0})
     )
@@ -814,7 +875,7 @@ def test_loader_is_awaited_on_the_endpoint_loop(
         loops["worker"] = asyncio.get_running_loop()
         return await asyncio.to_thread(function)
 
-    monkeypatch.setattr(local_lime, "load_local_explanation_data", load_data)
+    monkeypatch.setattr(endpoint_runtime, "load_local_explanation_data", load_data)
     monkeypatch.setattr(local_lime, "run_local_worker", run_worker)
     response = TestClient(_app()).post("/explainers/local/lime", json=_payload())
 
@@ -839,7 +900,7 @@ def test_slow_loader_is_cancelled_by_the_absolute_deadline(
             stopped.set()
         return _data()
 
-    monkeypatch.setattr(local_lime, "load_local_explanation_data", slow_loader)
+    monkeypatch.setattr(endpoint_runtime, "load_local_explanation_data", slow_loader)
     response = TestClient(_app()).post(
         "/explainers/local/lime",
         json=_payload(explainer={"timeout": 0.05, "confidence": 1.0}),
@@ -896,7 +957,7 @@ def test_deadline_guard_stops_slow_cpu_work_and_worker_cleanup(
         return LIMEConfidenceIntervalResult(None, None)
 
     monkeypatch.setattr(local_lime, "_LIME_AVAILABLE", True)
-    monkeypatch.setattr(local_lime, "load_local_explanation_data", load_data)
+    monkeypatch.setattr(endpoint_runtime, "load_local_explanation_data", load_data)
     monkeypatch.setattr(local_lime, "create_prediction_execution", create_execution)
     monkeypatch.setattr(
         local_lime, "create_lime_explainer", lambda *_a, **_k: _FakeExplainer()

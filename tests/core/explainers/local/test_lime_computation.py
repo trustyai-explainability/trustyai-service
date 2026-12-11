@@ -13,8 +13,10 @@ import pytest
 
 import trustyai_service.core.explainers.local.lime as lime_core
 from trustyai_service.core.explainers.local.lime import (
+    LIMEAllocationError,
     LIMEConfidenceIntervalResult,
     LIMEExplanationResult,
+    _validate_allocation_budget,
     compute_lime_confidence_intervals,
     compute_lime_explanation,
     create_lime_explainer,
@@ -266,6 +268,16 @@ def test_oversized_neighborhood_is_rejected_before_explainer_call() -> None:
         )
 
     assert calls == []
+
+
+def test_allocation_budget_accounts_for_the_prediction_output_matrix() -> None:
+    """Reject a wide-output request whose neighborhood alone would fit."""
+    instance = np.zeros(100)
+    # 3 * 100_000 * 100 * 8 = 240 MiB: passes the neighborhood-only estimate
+    _validate_allocation_budget(instance, 100_000)
+    # a coexisting 500-column probability matrix (~750 MiB more) does not
+    with pytest.raises(LIMEAllocationError, match="bounded memory allocation budget"):
+        _validate_allocation_budget(instance, 100_000, prediction_width=500)
 
 
 def test_confidence_rejects_oversized_neighborhood_before_explainer_call() -> None:
@@ -724,8 +736,8 @@ def test_classification_explanation_rejects_unavailable_labels(
         )
 
 
-def test_confidence_all_degenerate_samples_return_empty_bounds() -> None:
-    """Return no intervals when every stochastic local fit is degenerate."""
+def test_confidence_all_degenerate_samples_fail_loudly() -> None:
+    """Raise instead of silently omitting bounds when every replicate degenerates."""
 
     class DegenerateExplainer:
         feature_names = ("f0",)
@@ -736,16 +748,15 @@ def test_confidence_all_degenerate_samples_return_empty_bounds() -> None:
             message = "singular local regression"
             raise ValueError(message)
 
-    result = compute_lime_confidence_intervals(
-        DegenerateExplainer(),
-        np.zeros(1),
-        lambda values: values[:, :1],
-        num_samples=10,
-        num_features=1,
-        confidence=0.9,
-        n_bootstrap=2,
-        seed=None,
-        label=None,
-    )
-
-    assert result == LIMEConfidenceIntervalResult(None, None)
+    with pytest.raises(ValueError, match="no usable fits"):
+        compute_lime_confidence_intervals(
+            DegenerateExplainer(),
+            np.zeros(1),
+            lambda values: values[:, :1],
+            num_samples=10,
+            num_features=1,
+            confidence=0.9,
+            n_bootstrap=2,
+            seed=None,
+            label=None,
+        )

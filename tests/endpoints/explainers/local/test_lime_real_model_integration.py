@@ -7,6 +7,8 @@ import importlib
 import numpy as np
 import pytest
 
+from trustyai_service.service.explainers.local import endpoint_runtime
+
 from .integration_helpers import FakeKServe, LocalStorage, enabled_test_client
 
 
@@ -76,10 +78,10 @@ def test_model_lime_calls_loopback_provider_and_excludes_target_and_synthetic_ro
             return data
 
         with enabled_test_client() as client:
-            lime_module = importlib.import_module(
-                "trustyai_service.endpoints.explainers.local_lime"
+            importlib.import_module("trustyai_service.endpoints.explainers.local_lime")
+            monkeypatch.setattr(
+                endpoint_runtime, "load_local_explanation_data", load_data
             )
-            monkeypatch.setattr(lime_module, "load_local_explanation_data", load_data)
 
             response = client.post(
                 "/explainers/local/lime", json=_request(fake.base_url)
