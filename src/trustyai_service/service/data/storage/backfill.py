@@ -9,6 +9,13 @@ Usage::
 
     SERVICE_STORAGE_FORMAT=PVC STORAGE_DATA_FOLDER=/data \\
         python -m trustyai_service.service.data.storage.backfill
+
+Notes:
+- Index maintenance is single-process. Do not run this concurrently with
+  serving replicas that share the same PVC.
+- Read-only mounts cannot warm the index; use a writable mount or a
+  read-write role.
+
 """
 
 from __future__ import annotations
@@ -30,24 +37,42 @@ logger = logging.getLogger(__name__)
 
 async def backfill(
     storage: PVCStorage, model_ids: list[str] | None = None
-) -> dict[str, int]:
+) -> tuple[dict[str, int], list[str]]:
     """Rebuild the explainer index for the given models (or all stored models).
+
+    One failing model does not abort the rest; failures are logged, summarized,
+    and reflected in the process exit code.
 
     Args:
         storage: an initialized PVC storage backend.
         model_ids: models to warm; discovered from stored datasets when omitted.
 
     Returns:
-        dict[str, int]: indexed row count per model.
+        tuple[dict[str, int], list[str]]: indexed row count per model, and the
+            list of models that failed (absent from the first element).
 
     """
     models = model_ids if model_ids is not None else await _discover_models(storage)
     indexed: dict[str, int] = {}
+    failures: dict[str, str] = {}
     for model_id in models:
-        stats = await storage.rebuild_explainer_index(model_id)
+        try:
+            stats = await storage.rebuild_explainer_index(model_id)
+        except Exception as exc:
+            failures[model_id] = f"{type(exc).__name__}"
+            logger.warning(
+                "Failed to backfill model=%s: %s", model_id, type(exc).__name__
+            )
+            continue
         indexed[model_id] = stats.indexed_rows
         logger.info("Indexed %s rows for model=%s", stats.indexed_rows, model_id)
-    return indexed
+    if failures:
+        logger.warning(
+            "backfill finished with %d failure(s): %s",
+            len(failures),
+            ", ".join(sorted(failures)),
+        )
+    return indexed, list(failures)
 
 
 async def _discover_models(storage: PVCStorage) -> list[str]:
@@ -79,10 +104,12 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    indexed = asyncio.run(backfill(storage, args.models))
+    indexed, failures = asyncio.run(backfill(storage, args.models))
     for model_id, rows in sorted(indexed.items()):
         print(f"{model_id}: {rows} rows indexed")  # noqa: T201 - CLI output
-    return 0
+    for model_id in failures:
+        print(f"{model_id}: FAILED")  # noqa: T201 - CLI output
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":
