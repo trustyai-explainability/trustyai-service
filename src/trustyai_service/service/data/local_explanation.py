@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
 
+from trustyai_service.service.config import feature_flags
 from trustyai_service.service.constants import (
     INPUT_SUFFIX,
     METADATA_ID_COL,
@@ -25,6 +27,8 @@ if TYPE_CHECKING:
     from trustyai_service.service.data.storage.storage_interface import (
         StorageInterface,
     )
+
+logger = logging.getLogger(__name__)
 
 _CHUNK_SIZE = 1000
 _MATRIX_RANK = 2
@@ -386,10 +390,130 @@ async def load_local_explanation_data(
         if storage_interface is None
         else storage_interface
     )
+    normalized_prediction_id = _decode_id_value(prediction_id)
+    mode = feature_flags.EXPLAINER_INDEX_MODE
+
+    if mode != "scan":
+        try:
+            indexed = await _load_from_index(
+                storage, model_id, normalized_prediction_id, max_background_rows
+            )
+        except OSError as exc:
+            # A stale index on a read-only mount cannot be rebuilt. Fall back to
+            # the scanning path instead of failing an otherwise serviceable read.
+            logger.warning(
+                "explainer index read failed for model=%s; scanning instead",
+                model_id,
+                exc_info=exc,
+            )
+            indexed = None
+        if indexed is not None:
+            if mode == "shadow":
+                try:
+                    scanned = await _load_by_scanning(
+                        storage, model_id, normalized_prediction_id, max_background_rows
+                    )
+                except (LocalDataError, OSError) as exc:
+                    # Shadow comparison must not turn a valid indexed result into a
+                    # failed request.
+                    logger.warning(
+                        "shadow scan failed for model=%s; serving the indexed result",
+                        model_id,
+                        exc_info=exc,
+                    )
+                else:
+                    _compare_index_and_scan(indexed=indexed, scanned=scanned)
+            return indexed
+
+    return await _load_by_scanning(
+        storage, model_id, normalized_prediction_id, max_background_rows
+    )
+
+
+async def _load_from_index(
+    storage: StorageInterface,
+    model_id: str,
+    prediction_id: str,
+    max_background_rows: int,
+) -> LocalExplanationData | None:
+    """Load an explanation through the storage index, when the backend has one.
+
+    Returns None when the backend does not implement the capability, so the caller
+    can fall back to scanning.
+    """
+    try:
+        rows = await storage.explanation_rows(
+            model_id, prediction_id, max_background_rows
+        )
+    except NotImplementedError:
+        return None
+    if rows is None:
+        # A lagging index can miss an ID that the scan path still resolves. Let
+        # the caller scan rather than turning an index miss into a 404.
+        return None
+    instance, background, feature_names = rows
+    feature_names = [str(name) for name in feature_names]
+    if not feature_names or len(set(feature_names)) != len(feature_names):
+        # Same stored-data defect the scanning path rejects; never serve it
+        # silently from the index just because the index read worked.
+        msg = "Stored input aliases are missing or ambiguous"
+        raise LocalDataError(msg)
+    instance = _numeric_matrix(
+        instance,
+        expected_rows=1,
+        expected_columns=len(feature_names),
+        name="input",
+    )
+    background = _numeric_matrix(
+        background,
+        expected_rows=int(background.shape[0]),
+        expected_columns=len(feature_names),
+        name="input",
+    )
+    return LocalExplanationData(
+        model_id=model_id,
+        prediction_id=prediction_id,
+        instance=instance[0],
+        feature_names=feature_names,
+        background=background,
+    )
+
+
+def _compare_index_and_scan(
+    *, indexed: LocalExplanationData, scanned: LocalExplanationData
+) -> None:
+    """Log a mismatch between the indexed and scanned views of one request.
+
+    Shadow mode serves the indexed result either way: the comparison proves the
+    index before it is trusted, it does not gate the request.
+    """
+    mismatch = (
+        indexed.feature_names != scanned.feature_names
+        or not np.array_equal(indexed.instance, scanned.instance)
+        or not np.array_equal(indexed.background, scanned.background)
+    )
+    if mismatch:
+        logger.error(
+            "explainer index and scan disagree",
+            extra={
+                "model_name": indexed.model_id,
+                "indexed_rows": int(indexed.background.shape[0]),
+                "scanned_rows": int(scanned.background.shape[0]),
+            },
+        )
+
+
+async def _load_by_scanning(
+    storage: StorageInterface,
+    model_id: str,
+    prediction_id: str,
+    max_background_rows: int,
+) -> LocalExplanationData:
+    """Load an explanation by scanning stored metadata and rows."""
     input_dataset = model_id + INPUT_SUFFIX
     metadata_dataset = model_id + METADATA_SUFFIX
 
-    normalized_prediction_id = _decode_id_value(prediction_id)
+    prediction_id = _decode_id_value(prediction_id)
     (
         input_rows,
         target_index,
@@ -399,7 +523,7 @@ async def load_local_explanation_data(
         storage,
         input_dataset=input_dataset,
         metadata_dataset=metadata_dataset,
-        prediction_id=normalized_prediction_id,
+        prediction_id=prediction_id,
     )
 
     background = await _load_background(
@@ -415,7 +539,7 @@ async def load_local_explanation_data(
     )
     return LocalExplanationData(
         model_id=model_id,
-        prediction_id=normalized_prediction_id,
+        prediction_id=prediction_id,
         instance=instance_matrix[0],
         feature_names=feature_names,
         background=background,
