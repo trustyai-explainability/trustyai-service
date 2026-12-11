@@ -14,6 +14,15 @@ from trustyai_service.service.data.metadata.storage_metadata import StorageMetad
 from trustyai_service.service.data.modelmesh_parser import PartialPayload
 
 
+class IndexUnusableError(RuntimeError):
+    """The explainer index cannot serve this read and the caller must scan.
+
+    Distinct from an unknown prediction id: the row may exist, the index just
+    cannot prove where. Collapsing the two would either hide a broken index behind
+    404s or scan on every genuinely missing id.
+    """
+
+
 class StorageInterface(ABC):
     """Abstract interface for data storage backends."""
 
