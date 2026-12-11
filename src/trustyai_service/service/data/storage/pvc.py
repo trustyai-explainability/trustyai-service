@@ -32,7 +32,11 @@ from trustyai_service.service.data.metadata.storage_metadata import StorageMetad
 from trustyai_service.service.data.modelmesh_parser import PartialPayload
 from trustyai_service.service.data.storage import pvc_index
 from trustyai_service.service.data.storage.exceptions import DeserializationError
+from trustyai_service.service.data.storage.storage_interface import (
+    IndexUnusableError,
+)
 from trustyai_service.service.data.synthetic_tags import is_synthetic_tag
+from trustyai_service.service.explainers.local import metrics
 from trustyai_service.service.payloads.service.schema import Schema
 from trustyai_service.service.payloads.service.schema_item import SchemaItem
 from trustyai_service.service.payloads.values.data_type import DataType
@@ -693,22 +697,22 @@ class PVCStorage(StorageInterface):
         prediction_id: str,
         background_size: int,
     ) -> tuple[np.ndarray, np.ndarray, list[str]] | None:
-        """Load instance, background and feature names in one locked read.
+        """Load instance, background and feature names from one locked read.
 
-        The happy path opens the file twice: a lightweight existence probe,
-        then one write-capable open that stats, sorts, reads, and gathers.
+        A path check runs first: opening a missing dataset in append mode would
+        create an empty file, so existence must be established without opening.
+        The happy path then opens the file once more to stat, sort, read, and
+        gather the rows.
 
         Raises:
+            IndexUnusableError: the index still disagrees with the data after one
+                rebuild; the caller should scan.
             _IndexStaleError: internally, when the index disagrees with the data;
                 the caller rebuilds once and retries.
 
         """
         input_dataset = model_id + INPUT_SUFFIX
         allocated = self.allocate_valid_dataset_name(input_dataset)
-        try:
-            await self.dataset_rows(input_dataset)
-        except MissingH5PYDataError:
-            return None
         for attempt in range(2):
             try:
                 return await self._explanation_rows_once(
@@ -724,18 +728,30 @@ class PVCStorage(StorageInterface):
                         "falling back to scan",
                         model_id,
                     )
-                    return None
+                    raise IndexUnusableError from None
                 if not self._index_writable(input_dataset):
-                    # Read-only mount: a stale index is unusable; do not pay a
-                    # full metadata deserialize to discover that fact.
+                    # Read-only mount: a stale index is unusable; do not pay
+                    # a full metadata deserialize to discover that fact.
                     logger.warning(
                         "explainer index is stale on a read-only mount for "
                         "model=%s; falling back to scan",
                         model_id,
                     )
-                    return None
-                # Derived state: rebuild rather than trust a lagging index.
-                await self.rebuild_explainer_index(model_id)
+                    raise IndexUnusableError from None
+                # Derived state: rebuild rather than trust a lagging index. A
+                # rebuild failure (missing metadata, corrupt rows) is not an
+                # OSError; surface it as unusable so the caller scans instead.
+                metrics.record_index_rebuild()
+                try:
+                    await self.rebuild_explainer_index(model_id)
+                except Exception as exc:
+                    logger.warning(
+                        "explainer index rebuild failed for model=%s (%s); "
+                        "falling back to scan",
+                        model_id,
+                        type(exc).__name__,
+                    )
+                    raise IndexUnusableError from None
         return None
 
     async def _explanation_rows_once(
@@ -747,6 +763,8 @@ class PVCStorage(StorageInterface):
     ) -> tuple[np.ndarray, np.ndarray, list[str]] | None:
         """Read one explanation, preferring the write-capable open for sorting."""
         async with self.get_lock(input_dataset):
+            if not self._dataset_file_exists(input_dataset):
+                return None
             try:
                 with H5PYContext(self, input_dataset, "a") as db:
                     return self._explanation_rows_locked(

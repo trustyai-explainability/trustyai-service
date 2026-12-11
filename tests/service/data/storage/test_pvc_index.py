@@ -472,3 +472,29 @@ async def test_index_missing_format_version_rebuilds(tmp_path: Path) -> None:
         del db[pvc_index.INDEX_GROUP].attrs["format_version"]
 
     assert await storage.lookup_row(MODEL, ids[0]) == 0
+
+
+@pytest.mark.asyncio
+async def test_stale_index_twice_is_unusable_not_missing(tmp_path: Path) -> None:
+    """An index that cannot be repaired is reported as unusable, not as a missing id."""
+    from trustyai_service.service.data.storage.storage_interface import (  # noqa: PLC0415
+        IndexUnusableError,
+    )
+
+    storage = _storage(tmp_path)
+    ids = await _write_model(storage)
+    await storage.rebuild_explainer_index(MODEL)
+
+    # Simulate an index that cannot be repaired: the rebuild becomes a no-op, so
+    # the retry observes the same disagreement.
+    async def noop_rebuild(_model_id: str) -> None:
+        return None
+
+    storage.rebuild_explainer_index = noop_rebuild  # type: ignore[method-assign]
+    # Appending rows the index has not seen makes it disagree with the data.
+    await storage.write_data(
+        f"{MODEL}{INPUT_SUFFIX}", np.zeros((1, len(FEATURES))), FEATURES
+    )
+
+    with pytest.raises(IndexUnusableError):
+        await storage.explanation_rows(MODEL, ids[0], 2)
