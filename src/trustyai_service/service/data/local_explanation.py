@@ -149,9 +149,6 @@ def _normalize_matrix(
     if expected_columns is not None and array.shape[1] != expected_columns:
         msg = f"Stored {name} columns do not match their aliases"
         raise LocalDataError(msg)
-    if array.shape[0] == 0:
-        msg = f"Stored {name} data must be non-empty"
-        raise LocalDataError(msg)
     return array
 
 
@@ -319,9 +316,6 @@ async def _load_background(
         )
         if not selected_indices:
             continue
-        if input_matrix is None:
-            msg = "Stored input data is unavailable"
-            raise LocalDataNotFoundError(msg)
         input_chunks.append(input_matrix)
         selected_rows += len(selected_indices)
 

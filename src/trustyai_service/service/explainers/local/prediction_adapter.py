@@ -45,7 +45,7 @@ def _as_numeric_array(raw: object, rows: int) -> np.ndarray:
     except (TypeError, ValueError) as exc:
         raise _invalid_response(_PREDICTIONS_NOT_NUMERIC) from exc
 
-    if values.ndim == 0 or values.dtype.kind not in "biuf":
+    if values.ndim == 0 or values.dtype.kind not in "iuf":
         raise _invalid_response(_PREDICTIONS_NOT_NUMERIC)
     if values.shape[0] != rows:
         raise _invalid_response(_PREDICTION_ROWS_INVALID)
