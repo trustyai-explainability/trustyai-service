@@ -364,3 +364,72 @@ async def test_index_path_non_finite_input_matches_scan(
             await loader_module.load_local_explanation_data(
                 MODEL, prediction_id, BACKGROUND, storage_interface=storage
             )
+
+
+def _fallback_count(reason: str) -> float:
+    """Read the fallback counter for one reason label."""
+    from prometheus_client import REGISTRY  # noqa: PLC0415
+
+    value = REGISTRY.get_sample_value(
+        "trustyai_explanation_index_fallback_total", {"reason": reason}
+    )
+    return value or 0.0
+
+
+def test_unusable_index_falls_back_to_scan_and_is_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A storage that cannot use its index is scanned, not failed, and is visible."""
+    storage, prediction_id = asyncio.run(_seeded_storage(tmp_path))
+    monkeypatch.setattr(feature_flags, "EXPLAINER_INDEX_MODE", "index")
+    before = _fallback_count("unusable")
+
+    async def unusable(*_args: object, **_kwargs: object) -> None:
+        from trustyai_service.service.data.storage.storage_interface import (  # noqa: PLC0415
+            IndexUnusableError,
+        )
+
+        message = "index unusable"
+        raise IndexUnusableError(message)
+
+    monkeypatch.setattr(storage, "explanation_rows", unusable)
+    result = _load(storage, prediction_id)
+
+    # The scan path produced a real explanation despite the broken index.
+    assert result.feature_names
+    assert _fallback_count("unusable") == before + 1
+
+
+def test_backend_without_capability_is_counted_as_unsupported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A backend that predates the capability is scanned and reported as such."""
+    storage, prediction_id = asyncio.run(_seeded_storage(tmp_path))
+    monkeypatch.setattr(feature_flags, "EXPLAINER_INDEX_MODE", "index")
+    monkeypatch.delattr(type(storage), "explanation_rows", raising=False)
+    before = _fallback_count("unsupported")
+
+    assert _load(storage, prediction_id).feature_names
+    assert _fallback_count("unsupported") == before + 1
+
+
+def test_fallback_metric_series_exist_at_import() -> None:
+    """The labeled fallback series are materialized at import, not lazily."""
+    from prometheus_client import REGISTRY  # noqa: PLC0415
+
+    assert (
+        REGISTRY.get_sample_value(
+            "trustyai_explanation_index_fallback_total", {"reason": "unsupported"}
+        )
+        is not None
+    )
+    assert (
+        REGISTRY.get_sample_value(
+            "trustyai_explanation_index_fallback_total", {"reason": "unusable"}
+        )
+        is not None
+    )
+    assert (
+        REGISTRY.get_sample_value("trustyai_explanation_index_rebuild_total")
+        is not None
+    )

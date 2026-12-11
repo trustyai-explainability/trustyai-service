@@ -33,6 +33,23 @@ INDEX_MISMATCH = Counter(
     "Requests where the explainer index disagreed with the scanning read path.",
 )
 
+# Rebuilds triggered when a read finds the index stale or corrupt. A slow-burn
+# rebuild regime is otherwise invisible: every read succeeds via the index, so
+# nothing looks wrong until a rebuild itself starts failing.
+INDEX_REBUILD = Counter(
+    "trustyai_explanation_index_rebuild_total",
+    "Index rebuilds triggered by a stale or corrupt read path.",
+)
+
+
+# Requests that fell back to scanning, by reason. Without this a broken index
+# degrades silently to the O(rows) path that the index exists to remove.
+INDEX_FALLBACK = Counter(
+    "trustyai_explanation_index_fallback_total",
+    "Explanation reads that fell back to scanning, by reason.",
+    ("reason",),
+)
+
 
 def record_scan(rows: int) -> None:
     """Record that a scanning read examined ``rows`` metadata rows."""
@@ -49,6 +66,22 @@ def record_storage_seconds(seconds: float) -> None:
     STORAGE_SECONDS.observe(max(seconds, 0.0))
 
 
+def record_index_fallback(reason: str) -> None:
+    """Record one read that fell back to scanning."""
+    INDEX_FALLBACK.labels(reason=reason).inc()
+
+
 def record_index_mismatch() -> None:
     """Record one disagreement between the index and the scan."""
     INDEX_MISMATCH.inc()
+
+
+def record_index_rebuild() -> None:
+    """Record one index rebuild triggered by a stale or corrupt read."""
+    INDEX_REBUILD.inc()
+
+
+# Materialize the labeled series at import so /metrics exposes them even before
+# the first event; an absent series would silence rate()-based alerts.
+INDEX_FALLBACK.labels(reason="unsupported")
+INDEX_FALLBACK.labels(reason="unusable")
