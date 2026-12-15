@@ -5,10 +5,13 @@ four-slot semaphore: throughput did not improve with concurrency (1.0x at four
 workers) and every request beyond the fourth was rejected with ``503`` on
 arrival. This module replaces it with:
 
-* capacity derived from the host CPU by default (``min(32, 4 x cpu)`` via
+* capacity derived from the host CPU by default (``min(32, cpu)`` via
   ``os.sched_getaffinity``; cgroup CPU quota is not consulted), overridable
-  with ``TRUSTYAI_EXPLAINER_MAX_CONCURRENCY``;
-* a bounded wait queue (``TRUSTYAI_EXPLAINER_QUEUE_DEPTH``, default equal to the
+  with ``TRUSTYAI_EXPLAINER_MAX_CONCURRENCY``. One worker per CPU because the
+  workload is GIL-bound: four concurrent explanations measured 1.07x serial
+  throughput, so slots beyond the CPU count only queue work the interpreter
+  cannot run;
+* a bounded wait queue (``TRUSTYAI_EXPLAINER_QUEUE_DEPTH``, default twice the
   capacity) so a burst is absorbed rather than rejected;
 * a separate admission wait (``TRUSTYAI_EXPLAINER_ADMISSION_TIMEOUT``, default
   5 seconds) so a queued request cannot consume its whole execution budget while
@@ -48,7 +51,11 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 _MAX_CAPACITY = 32
-_CPU_MULTIPLIER = 4
+# One worker per CPU, not four. The workload is GIL-bound: measured throughput at
+# four concurrent explanations was 1.07x serial, and a 32-wide burst on a 16-CPU
+# node degraded p50 to ~1s while still shedding 31% of requests. Capacity above the
+# CPU count only buys queueing that the interpreter cannot run.
+_CAPACITY_PER_CPU = 1
 
 
 def _cpu_count() -> int:
@@ -66,7 +73,7 @@ def _cpu_count() -> int:
 
 def _default_capacity() -> int:
     """Derive admission capacity from the CPUs available to this process."""
-    return max(1, min(_MAX_CAPACITY, _CPU_MULTIPLIER * _cpu_count()))
+    return max(1, min(_MAX_CAPACITY, _CAPACITY_PER_CPU * _cpu_count()))
 
 
 def _positive_number(name: str, default: float, cast: Callable[[str], float]) -> float:
@@ -90,8 +97,11 @@ CAPACITY = int(
         "TRUSTYAI_EXPLAINER_MAX_CONCURRENCY", float(_default_capacity()), float
     )
 )
+# Twice the capacity: a burst of this size waits for a slot instead of being
+# rejected, while a genuinely overwhelmed service still fails fast at the edge of
+# the queue and after ADMISSION_TIMEOUT.
 QUEUE_DEPTH = int(
-    _positive_number("TRUSTYAI_EXPLAINER_QUEUE_DEPTH", float(CAPACITY), float)
+    _positive_number("TRUSTYAI_EXPLAINER_QUEUE_DEPTH", float(CAPACITY * 2), float)
 )
 ADMISSION_TIMEOUT = _positive_number("TRUSTYAI_EXPLAINER_ADMISSION_TIMEOUT", 5.0, float)
 

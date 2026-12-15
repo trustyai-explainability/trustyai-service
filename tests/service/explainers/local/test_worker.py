@@ -172,6 +172,17 @@ async def test_rejects_only_when_the_queue_is_full(
     assert await waiter == "second"
 
 
+def test_default_capacity_is_one_worker_per_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Capacity tracks the CPU count, not a multiple of it, because of the GIL."""
+    monkeypatch.setattr(worker_module, "_cpu_count", lambda: 8)
+    assert worker_module._default_capacity() == 8
+    monkeypatch.setattr(worker_module, "_cpu_count", lambda: 64)
+    # Still bounded, so a large host does not admit an unbounded burst.
+    assert worker_module._default_capacity() == worker_module._MAX_CAPACITY
+
+
 def test_capacity_defaults_to_a_cpu_derived_value() -> None:
     """Default capacity is bounded, positive and CPU derived."""
     assert 1 <= worker_module._default_capacity() <= worker_module._MAX_CAPACITY
