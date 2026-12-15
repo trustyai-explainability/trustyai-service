@@ -152,6 +152,10 @@ def rebuild(db: h5py.File, ids: Sequence[str], organic: Sequence[int]) -> IndexS
     previous_version = (
         int(db[INDEX_GROUP].attrs.get(VERSION_ATTR, 0)) if INDEX_GROUP in db else 0
     )
+    for value in organic:
+        if value < 0 or value >= len(ids):
+            msg = "explainer index organic row value out of bounds"
+            raise ValueError(msg)
     _create(
         db,
         ids,
@@ -204,10 +208,23 @@ def record(
 
 
 def _refresh_sorted(db: h5py.File) -> None:
-    """Rebuild the sorted view from the arrival-order datasets."""
+    """Rebuild the sorted view from the arrival-order datasets.
+
+    Any out-of-range row value (including wrapped negatives) raises
+    ``ValueError`` so corrupt on-disk state falls into the rebuild path
+    instead of being served as silent wrong rows. The bound is the arrival
+    id count, which is always the committed row count at call time.
+    """
     group = db[INDEX_GROUP]
     ids = [_decode(value) for value in db[f"{INDEX_GROUP}/{_IDS}"][()]]
     rows = [int(value) for value in db[f"{INDEX_GROUP}/{_ROWS}"][()]]
+    if len(rows) != len(ids):
+        msg = "explainer index rows/ids length mismatch"
+        raise ValueError(msg)
+    for value in rows:
+        if value < 0 or value >= len(ids):
+            msg = "explainer index row value out of bounds"
+            raise ValueError(msg)
     order = sorted(range(len(ids)), key=lambda position: ids[position])
     for name in (_SORTED_IDS, _SORTED_ROWS):
         if name in group:
