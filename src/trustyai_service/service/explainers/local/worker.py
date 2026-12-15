@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 from typing import TYPE_CHECKING, cast
 
 from .error_mapping import LocalWorkerCapacityError
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -42,13 +45,26 @@ async def run_local_worker[T](function: Callable[[], T], duration: float) -> T:
 
         bridge_task = asyncio.create_task(bridge())
     except BaseException:
-        _WORKER_SLOTS.release()
         if task is not None:
-            # Consume the thread's eventual exception so it cannot surface
-            # as an unobserved task failure; the slot is already released.
-            task.add_done_callback(
-                lambda done: done.exception() if not done.cancelled() else None,
-            )
+            # Bridge creation failed, so no observer exists to hold the slot
+            # or consume the thread's exception. Hold the slot until the
+            # thread exits, return it then, and log the exception.
+            def _finish(done: asyncio.Task[T]) -> None:
+                _WORKER_SLOTS.release()
+                try:
+                    error = done.exception()
+                except asyncio.CancelledError:
+                    return
+                if error is not None:
+                    logger.warning(
+                        "local explainer worker raised after bridge creation "
+                        "failed: %s",
+                        type(error).__name__,
+                    )
+
+            task.add_done_callback(_finish)
+        else:
+            _WORKER_SLOTS.release()
         raise
     succeeded, result = await asyncio.wait_for(asyncio.shield(bridge_task), duration)
     if succeeded:
