@@ -426,12 +426,14 @@ async def load_local_explanation_data(
                         )
                     except (LocalDataError, OSError) as exc:
                         # Shadow comparison must not turn a valid indexed result into a
-                        # failed request.
+                        # failed request. A scan that examined nothing still owes one
+                        # rows_scanned observation so gate A6/A7 see a signal.
                         logger.warning(
                             "shadow scan failed for model=%s; serving the indexed result",
                             model_id,
                             exc_info=exc,
                         )
+                        metrics.record_scan(0)
                     else:
                         _compare_index_and_scan(indexed=indexed, scanned=scanned)
                 return indexed
