@@ -189,6 +189,29 @@ def test_shadow_scan_failure_does_not_fail_the_request(
     assert loaded.prediction_id == prediction_id
 
 
+def test_shadow_scan_failure_records_a_zero_rows_scanned_observation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A shadow scan that examines nothing still records an observation."""
+    storage, prediction_id = asyncio.run(_seeded_storage(tmp_path))
+    monkeypatch.setattr(feature_flags, "EXPLAINER_INDEX_MODE", "shadow")
+
+    async def fail_scan(*_args: object, **_kwargs: object) -> None:
+        msg = "simulated scan failure"
+        raise LocalDataError(msg)
+
+    recorded: list[float] = []
+
+    def spy_record_scan(rows: int) -> None:
+        recorded.append(float(rows))
+
+    monkeypatch.setattr(loader_module, "_load_by_scanning", fail_scan)
+    monkeypatch.setattr(loader_module.metrics, "record_scan", spy_record_scan)
+    _load(storage, prediction_id)
+
+    assert recorded == [0.0]
+
+
 def test_index_path_without_organic_background_matches_scan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
