@@ -35,6 +35,7 @@ import logging
 import math
 import os
 import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING, cast
 from weakref import WeakKeyDictionary
 
@@ -68,41 +69,31 @@ def _default_capacity() -> int:
     return max(1, min(_MAX_CAPACITY, _CPU_MULTIPLIER * _cpu_count()))
 
 
-def _positive_env(name: str, default: int) -> int:
-    """Read a positive integer setting, falling back on malformed values."""
+def _positive_number(name: str, default: float, cast: Callable[[str], float]) -> float:
+    """Read a positive finite number, falling back on malformed values."""
     raw = os.getenv(name)
     if raw is None:
         return default
     try:
-        value = int(raw)
+        value = cast(raw)
     except ValueError:
-        logger.warning("Ignoring non-numeric %s=%r; using %d", name, raw, default)
-        return default
-    if value < 1:
-        logger.warning("Ignoring non-positive %s=%r; using %d", name, raw, default)
-        return default
-    return value
-
-
-def _positive_float(name: str, default: float) -> float:
-    """Read a positive float setting, falling back on malformed values."""
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    try:
-        value = float(raw)
-    except ValueError:
-        logger.warning("Ignoring non-numeric %s=%r; using %.1f", name, raw, default)
+        logger.warning("Ignoring non-numeric %s=%r; using %s", name, raw, default)
         return default
     if not math.isfinite(value) or value <= 0:
-        logger.warning("Ignoring non-positive %s=%r; using %.1f", name, raw, default)
+        logger.warning("Ignoring non-positive %s=%r; using %s", name, raw, default)
         return default
     return value
 
 
-CAPACITY = _positive_env("TRUSTYAI_EXPLAINER_MAX_CONCURRENCY", _default_capacity())
-QUEUE_DEPTH = _positive_env("TRUSTYAI_EXPLAINER_QUEUE_DEPTH", CAPACITY)
-ADMISSION_TIMEOUT = _positive_float("TRUSTYAI_EXPLAINER_ADMISSION_TIMEOUT", 5.0)
+CAPACITY = int(
+    _positive_number(
+        "TRUSTYAI_EXPLAINER_MAX_CONCURRENCY", float(_default_capacity()), float
+    )
+)
+QUEUE_DEPTH = int(
+    _positive_number("TRUSTYAI_EXPLAINER_QUEUE_DEPTH", float(CAPACITY), float)
+)
+ADMISSION_TIMEOUT = _positive_number("TRUSTYAI_EXPLAINER_ADMISSION_TIMEOUT", 5.0, float)
 
 
 class _Admission:
