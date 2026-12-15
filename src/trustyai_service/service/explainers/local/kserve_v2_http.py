@@ -31,7 +31,7 @@ from .model_provider import (
     ProviderInvalidResponseError,
     ProviderUnavailableError,
 )
-from .transport_config import resolve_outbound_addresses
+from .transport_config import has_unsafe_url_character, resolve_outbound_addresses
 
 _MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 _HTTP_SUCCESS_MIN = 200
@@ -201,17 +201,6 @@ def _invalid_base_url(message: str = "base_url must be an HTTP(S) URL") -> None:
     raise ProviderInvalidRequestError(message)
 
 
-def _has_unsafe_url_character(value: str) -> bool:
-    """Return whether a URL component contains unsafe raw characters."""
-    return any(
-        ord(character) < _CONTROL_CHAR_LIMIT
-        or ord(character) == _DEL_CHAR
-        or character.isspace()
-        or character in {"\\", "%"}
-        for character in value
-    )
-
-
 def _validate_authority_port(netloc: str) -> None:
     """Reject malformed, empty, and out-of-range explicit authority ports."""
     if netloc.startswith("["):
@@ -240,7 +229,7 @@ def _validate_authority_port(netloc: str) -> None:
 
 def _normalize_base_url(value: object) -> str:
     """Validate and normalize an HTTP(S) KServe server root."""
-    if not isinstance(value, str) or _has_unsafe_url_character(value):
+    if not isinstance(value, str) or has_unsafe_url_character(value):
         _invalid_base_url("base_url contains unsafe characters")
     try:
         parsed = urlsplit(value)
@@ -259,7 +248,7 @@ def _normalize_base_url(value: object) -> str:
             _invalid_base_url(
                 "base_url must not contain credentials, query, or fragment"
             )
-        if _has_unsafe_url_character(parsed.netloc):
+        if has_unsafe_url_character(parsed.netloc):
             _invalid_base_url("base_url contains an unsafe authority")
         if not parsed.hostname:
             _invalid_base_url("base_url has an invalid authority")
@@ -271,7 +260,7 @@ def _normalize_base_url(value: object) -> str:
         raise ProviderInvalidRequestError(message) from exc
 
     path = parsed.path
-    if _has_unsafe_url_character(path):
+    if has_unsafe_url_character(path):
         _invalid_base_url("base_url contains an unsafe path")
     if any(part in {".", ".."} for part in path.split("/")):
         _invalid_base_url("base_url contains path traversal")
