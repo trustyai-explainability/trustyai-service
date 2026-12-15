@@ -13,7 +13,7 @@ from trustyai_service.service.constants import (
     SYNTHETIC_TAG,
 )
 from trustyai_service.service.data.storage import pvc_index
-from trustyai_service.service.data.storage.pvc import PVCStorage
+from trustyai_service.service.data.storage.pvc import H5PYContext, PVCStorage
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -471,4 +471,74 @@ async def test_index_missing_format_version_rebuilds(tmp_path: Path) -> None:
     with H5PYContext(storage, f"{MODEL}{INPUT_SUFFIX}", "a") as db:
         del db[pvc_index.INDEX_GROUP].attrs["format_version"]
 
+    assert await storage.lookup_row(MODEL, ids[0]) == 0
+
+
+@pytest.mark.asyncio
+async def test_first_batch_is_indexed_by_ingest_not_lazily(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ingest must record the first batch; reads must not depend on a rebuild."""
+    storage = _storage(tmp_path)
+
+    async def fail_rebuild(_model_id: str) -> None:
+        msg = "rebuild_explainer_index must not be called"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(storage, "rebuild_explainer_index", fail_rebuild)
+    rows = np.arange(4 * len(FEATURES), dtype=np.float64).reshape(4, len(FEATURES))
+    metadata = [
+        ["first-id-0", "2026-01-01T00:00:00", 0.0, []],
+        ["first-id-1", "2026-01-01T00:00:01", 1.0, []],
+        ["first-id-2", "2026-01-01T00:00:02", 2.0, []],
+        ["first-id-3", "2026-01-01T00:00:03", 3.0, []],
+    ]
+    await storage.write_data_batch(
+        [
+            (f"{MODEL}{INPUT_SUFFIX}", rows, FEATURES),
+            (
+                f"{MODEL}{METADATA_SUFFIX}",
+                np.array(metadata, dtype=object),
+                METADATA_COLUMNS,
+            ),
+        ]
+    )
+
+    assert await storage.lookup_row(MODEL, "first-id-3") == 3
+
+
+@pytest.mark.asyncio
+async def test_clamped_index_is_not_rebuilt_per_request(tmp_path: Path) -> None:
+    """A permanently clamped index is rebuilt once, not once per read."""
+    storage = _storage(tmp_path)
+    await storage.write_data(
+        f"{MODEL}{INPUT_SUFFIX}", np.zeros((3, len(FEATURES))), FEATURES
+    )
+    # Metadata shorter than input: a state no rebuild can repair.
+    await storage.write_data(
+        f"{MODEL}{METADATA_SUFFIX}",
+        np.array([["id-0", "t", 0.0, []]], dtype=object),
+        METADATA_COLUMNS,
+    )
+
+    assert await storage.lookup_row(MODEL, "id-0") == 0
+    futile_before = dict(storage._rebuild_futile)
+    assert await storage.lookup_row(MODEL, "id-0") == 0
+    assert storage._rebuild_futile == futile_before
+
+
+@pytest.mark.asyncio
+async def test_corrupt_index_row_values_trigger_rebuild_not_wrong_rows(
+    tmp_path: Path,
+) -> None:
+    """Row values outside the input range are rejected, not served."""
+    storage = _storage(tmp_path)
+    ids = await _write_model(storage)
+    await storage.rebuild_explainer_index(MODEL)
+    with H5PYContext(storage, f"{MODEL}{INPUT_SUFFIX}", "a") as db:
+        ds = db[f"{pvc_index.INDEX_GROUP}/{pvc_index._ROWS}"]
+        for position in range(ds.shape[0]):
+            ds[position] = -(position + 1)
+
+    # The corrupt view must not serve, and a rebuild recovers the truth.
     assert await storage.lookup_row(MODEL, ids[0]) == 0
