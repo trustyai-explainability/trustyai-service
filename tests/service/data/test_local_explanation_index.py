@@ -433,6 +433,8 @@ async def test_permanently_short_metadata_does_not_rebuild_per_read(
     # The first read triggers one rebuild; the second is served without one.
     assert calls_after_first == 1
     assert calls == calls_after_first
+
+
 def _fallback_count(reason: str) -> float:
     """Read the fallback counter for one reason label."""
     from prometheus_client import REGISTRY  # noqa: PLC0415
@@ -500,4 +502,3 @@ def test_fallback_metric_series_exist_at_import() -> None:
         REGISTRY.get_sample_value("trustyai_explanation_index_rebuild_total")
         is not None
     )
-
