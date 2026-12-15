@@ -2,11 +2,11 @@ name: Explainability Performance
 
 # Regression gate for the local explainer request path.
 #
-# Scope note: this workflow is deliberately path-filtered so it cannot become a
-# red required check on unrelated PRs before the index path is the default. Pin
-# the order when making this required: the index default (#472) must be live on
-# main and merged with the fallback-visibility fix (#477) first; then drop the
-# `paths:` filter, then make the job a required check on the `perf` job id.
+# This workflow is path-filtered while the series lands so it cannot become a red
+# required check on unrelated PRs before the index path is the default. The flip
+# (#472) carries the fallback-visibility work with it. Once #472 has landed,
+# drop the `paths:` filter (#473) and mark the `Explainability Performance`
+# check as required on `main`.
 #
 # Thresholds and the measurement contract live in tests/perf/test_explainability_perf.py.
 
@@ -18,6 +18,7 @@ on:
       - "src/trustyai_service/service/data/**"
       - "src/trustyai_service/endpoints/explainers/**"
       - "src/trustyai_service/service/explainers/**"
+      - "src/trustyai_service/service/config/feature_flags.py"
       - "src/trustyai_service/core/explainers/**"
       - "pyproject.toml"
       - "uv.lock"
