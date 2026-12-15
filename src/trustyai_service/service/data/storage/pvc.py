@@ -140,6 +140,20 @@ class PVCStorage(StorageInterface):
         else:
             self.locks = {}
         self.global_lock = asyncio.Lock()
+        # Tracks (input_dataset -> row count) for which a full rebuild already
+        # proved unable to converge (e.g. metadata shorter than input after a
+        # partial batch commit). Used to fall back to the scan path without a
+        # rebuild per request. Keyed per data generation: a subsequent ingest
+        # grows the mismatch and triggers exactly one new rebuild attempt.
+        self._rebuild_futile: dict[str, int] = {}
+
+    def _rebuild_is_futile(self, input_dataset: str, rows: int) -> bool:
+        """Return whether a rebuild at this row count already failed to converge."""
+        return self._rebuild_futile.get(input_dataset) == rows
+
+    def _mark_rebuild_futile(self, input_dataset: str, rows: int) -> None:
+        """Record that a rebuild at this row count failed to converge."""
+        self._rebuild_futile[input_dataset] = rows
 
     def _get_filename(self, dataset_name: str) -> str:
         """Get the H5PY filename of a particular dataset.
@@ -431,6 +445,9 @@ class PVCStorage(StorageInterface):
                 continue
             try:
                 start_row = await self.dataset_rows(input_dataset)
+            except MissingH5PYDataError:
+                # First batch for the model: the dataset does not exist yet.
+                start_row = 0
             except Exception:
                 logger.warning(
                     "Skipping explainer index update for %s: unreadable row count",
@@ -557,7 +574,10 @@ class PVCStorage(StorageInterface):
         A read-only mount never rebuilds: it reports the stats found on disk
         and the caller decides whether the index can serve. A corrupt index
         (unreadable ids, broken sorted view) is rebuilt from the metadata
-        instead of crashing the read path.
+        instead of crashing the read path. An index clamped below the input
+        row count (metadata shorter than input, e.g. after a partial batch
+        commit) is served as-is: lookups inside its range are valid; ids
+        beyond it miss and fall back to the scan. Never index-leading data.
         """
         input_dataset = model_id + INPUT_SUFFIX
         allocated = self.allocate_valid_dataset_name(input_dataset)
@@ -583,6 +603,14 @@ class PVCStorage(StorageInterface):
                             )
                         else:
                             return self._index_file(input_dataset), stats, True
+                    if stats.indexed_rows < rows and self._rebuild_is_futile(
+                        input_dataset, rows
+                    ):
+                        # Already rebuilt at this data generation without
+                        # converging; serve the clamped index as-is. Lookups
+                        # inside its range still hit; ids beyond miss and fall
+                        # back to the scan.
+                        return self._index_file(input_dataset), stats, True
                     # fall through to the rebuild
             except OSError:
                 if not self._dataset_file_exists(input_dataset):
@@ -617,11 +645,13 @@ class PVCStorage(StorageInterface):
                             "input_rows": rows,
                         },
                     )
-                return (
-                    self._index_file(input_dataset),
-                    pvc_index.rebuild(db, ids, organic),
-                    True,
-                )
+                stats = pvc_index.rebuild(db, ids, organic)
+                if stats.indexed_rows < rows:
+                    # Rebuilt but cannot converge at this data generation:
+                    # remember it so subsequent reads serve the clamped index
+                    # instead of paying a full metadata deserialize per read.
+                    self._mark_rebuild_futile(input_dataset, rows)
+                return self._index_file(input_dataset), stats, True
 
     async def data_version(self, model_id: str) -> int:
         """Return the ingest version recorded with the explainer index."""
