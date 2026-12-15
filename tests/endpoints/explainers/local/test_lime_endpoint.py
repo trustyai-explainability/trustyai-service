@@ -8,6 +8,7 @@ import math
 import threading
 import time
 from http import HTTPStatus
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, ClassVar
 
 import numpy as np
@@ -53,11 +54,13 @@ class _FakeExecution:
         *,
         classification: bool = False,
         classification_width: int = 2,
+        metadata: object | None = None,
     ) -> None:
         self.provider = _ProviderObservability()
         self.resolved_output_name = "score"
         self.classification = classification
         self.classification_width = classification_width
+        self.metadata = metadata
         self.calls: list[np.ndarray] = []
         self.close_calls = 0
 
@@ -336,6 +339,27 @@ def test_over_budget_request_is_rejected_before_provider_traffic(
     assert response.status_code == HTTPStatus.BAD_REQUEST
     assert response.json()["detail"]["code"] == "invalid_request"
     assert execution_called == []
+
+
+def test_over_budget_output_width_is_rejected_before_inference(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A wide-output model trips the allocation budget before any inference."""
+    metadata = SimpleNamespace(output_shape=(-1, 100_000))
+    execution = _FakeExecution(metadata=metadata)
+    _install_successful_worker(monkeypatch, execution=execution)
+
+    response = TestClient(_app()).post(
+        "/explainers/local/lime",
+        json=_payload(
+            task="CLASSIFICATION",
+            explainer={"num_samples": 100_000, "confidence": 1.0},
+        ),
+    )
+
+    assert response.status_code == HTTPStatus.BAD_REQUEST
+    assert response.json()["detail"]["code"] == "invalid_request"
+    assert execution.calls == []
 
 
 def test_constant_background_columns_are_rejected_with_400(
