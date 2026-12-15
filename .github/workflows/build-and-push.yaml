@@ -21,6 +21,11 @@ permissions: read-all
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
+    env:
+      # Canonical upstream release repository. The operator overlay must
+      # consume this name; the old repositories are no longer published.
+      QUAY_REPO: quay.io/trustyai/odh-trustyai-service-py
+      QUAY_REPOS: "quay.io/trustyai/odh-trustyai-service-py"
     permissions:
       contents: read
       security-events: write
@@ -50,24 +55,26 @@ jobs:
 
       - name: Build image
         env:
-          QUAY_REPO: ${{ vars.QUAY_RELEASE_REPO }}
           TAGS: ${{ steps.tags.outputs.tags }}
           VERSION: ${{ steps.tags.outputs.version }}
           VCS_REF: ${{ github.sha }}
         run: |
-          # Build image with first tag
           FIRST_TAG=$(echo "${TAGS}" | awk '{print $1}')
+
           docker build -f Containerfile \
             --build-arg VERSION="${VERSION}" \
             --build-arg BUILD_DATE="$(date -u +'%Y-%m-%dT%H:%M:%SZ')" \
             --build-arg VCS_REF="${VCS_REF}" \
             -t "${QUAY_REPO}:${FIRST_TAG}" .
 
-          # Tag with additional tags if present
-          for tag in ${TAGS}; do
-            if [[ "${tag}" != "${FIRST_TAG}" ]]; then
-              docker tag "${QUAY_REPO}:${FIRST_TAG}" "${QUAY_REPO}:${tag}"
-            fi
+          # Tag every requested tag on every target repository.
+          for repo in ${QUAY_REPOS}; do
+            for tag in ${TAGS}; do
+              if [[ "${repo}" == "${QUAY_REPO}" && "${tag}" == "${FIRST_TAG}" ]]; then
+                continue
+              fi
+              docker tag "${QUAY_REPO}:${FIRST_TAG}" "${repo}:${tag}"
+            done
           done
 
       - name: Log in to Quay
@@ -78,19 +85,19 @@ jobs:
 
       - name: Push to Quay
         env:
-          QUAY_REPO: ${{ vars.QUAY_RELEASE_REPO }}
           TAGS: ${{ steps.tags.outputs.tags }}
         run: |
-          # Push all tags
-          for tag in ${TAGS}; do
-            docker push "${QUAY_REPO}:${tag}"
+          for repo in ${QUAY_REPOS}; do
+            for tag in ${TAGS}; do
+              docker push "${repo}:${tag}"
+            done
           done
 
       - name: Trivy scan
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # 0.36.0
         with:
           scan-type: 'image'
-          image-ref: "${{ vars.QUAY_RELEASE_REPO }}:${{ steps.tags.outputs.primary_tag }}"
+          image-ref: "${{ env.QUAY_REPO }}:${{ steps.tags.outputs.primary_tag }}"
           format: 'sarif'
           output: 'trivy-results.sarif'
           severity: 'MEDIUM,HIGH,CRITICAL'
