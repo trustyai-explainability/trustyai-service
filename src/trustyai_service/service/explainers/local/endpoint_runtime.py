@@ -24,8 +24,6 @@ from trustyai_service.service.data.local_explanation import (
 )
 from trustyai_service.service.explainers.local.error_mapping import (
     ErrorResponse,
-    LocalDataError,
-    LocalDataNotFoundError,
     map_error,
 )
 from trustyai_service.service.explainers.local.model_provider import (
@@ -49,12 +47,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 MISSING_DATA_DETAIL = "Local explanation data was not found"
-LOADER_MISSING_DATA_DETAIL = "No stored data exists for the requested model"
-LOADER_DATA_ERROR_PREFIXES = (
-    "No organic background data",
-    "Prediction ID ",
-    "Stored ",
-)
 CLASS_INDEX_TASK_DETAIL = "class_index is only valid for classification"
 CLASS_INDEX_INVALID_DETAIL = "class_index is invalid for model output"
 WIDER_CLASS_DETAIL = "class_index is required for wider classification output"
@@ -68,12 +60,6 @@ def remaining_before_deadline(deadline: float) -> float:
     if remaining <= 0:
         raise ProviderDeadlineError
     return remaining
-
-
-def is_loader_data_error(error: ValueError) -> bool:
-    """Recognize plain semantic errors emitted by the shared storage loader."""
-    message = str(error)
-    return message.startswith(LOADER_DATA_ERROR_PREFIXES)
 
 
 async def load_explanation_data(
@@ -99,18 +85,6 @@ async def load_explanation_data(
         )
     except TimeoutError as exc:
         raise ProviderDeadlineError from exc
-    except LocalDataNotFoundError:
-        raise
-    except LocalDataError:
-        raise
-    except LookupError as exc:
-        if type(exc) is not LookupError or str(exc) != LOADER_MISSING_DATA_DETAIL:
-            raise
-        raise LocalDataNotFoundError(MISSING_DATA_DETAIL) from exc
-    except ValueError as exc:
-        if not is_loader_data_error(exc):
-            raise
-        raise LocalDataError(str(exc)) from exc
 
 
 def provider_observability(
