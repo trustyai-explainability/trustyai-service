@@ -2,27 +2,21 @@ name: Explainability Performance
 
 # Regression gate for the local explainer request path.
 #
-# This workflow is path-filtered while the series lands so it cannot become a red
-# required check on unrelated PRs before the index path is the default. The flip
-# (#472) carries the fallback-visibility work with it. Once #472 has landed,
-# drop the `paths:` filter (#473) and mark the `Explainability Performance`
-# check as required on `main`.
+# The index path is the product default, so this runs on every pull request and
+# on pushes to main. Merge only after the default flip (#472) is live on main;
+# otherwise this is a red, legitimately failing required check on every
+# unrelated PR. The flip carries the fallback-visibility work with it.
+#
+# After merging, mark the `Explainability Performance` check (job id `perf`)
+# as a required status check in Settings -> Branches -> Branch protection rules.
 #
 # Thresholds and the measurement contract live in tests/perf/test_explainability_perf.py.
 
 on:
   pull_request:
     branches: [main, "perf/**", "codex/**"]
-    paths:
-      - "tests/perf/**"
-      - "src/trustyai_service/service/data/**"
-      - "src/trustyai_service/endpoints/explainers/**"
-      - "src/trustyai_service/service/explainers/**"
-      - "src/trustyai_service/service/config/feature_flags.py"
-      - "src/trustyai_service/core/explainers/**"
-      - "pyproject.toml"
-      - "uv.lock"
-      - ".github/workflows/explainability-perf.yaml"
+  push:
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
@@ -34,6 +28,7 @@ permissions:
 
 jobs:
   perf:
+    name: Explainability Performance
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # Measure the read path this job is meant to protect, not the host default.
@@ -41,7 +36,6 @@ jobs:
     # runners vary, and row independence (A1) is the assertion that catches
     # real regressions.
     env:
-      TRUSTYAI_EXPLAINER_INDEX: index
       GATE_MAX_FIXED_COST_MS: "50"
       TRUSTYAI_EXPLAINER_ADMISSION_TIMEOUT: "30"
     steps:
