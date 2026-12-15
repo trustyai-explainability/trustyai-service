@@ -106,6 +106,11 @@ def _synthetic_from_row(row: object) -> bool:
 class _IndexStaleError(Exception):
     """Raised internally when the explainer index disagrees with the stored rows."""
 
+    def __init__(self, rows: int | None = None) -> None:
+        """Carry the committed row count that defeated the index, when known."""
+        super().__init__()
+        self.rows = rows
+
 
 class MissingH5PYDataError(Exception):
     """Raised when a dataset that does not exist is accessed."""
@@ -578,7 +583,10 @@ class PVCStorage(StorageInterface):
                 )
             ids = ids[:rows]
             organic = [position for position in organic if position < rows]
-            return pvc_index.rebuild(db, ids, organic)
+            stats = pvc_index.rebuild(db, ids, organic)
+            if stats.indexed_rows < rows:
+                self._mark_rebuild_futile(input_dataset, rows)
+            return stats
 
     async def _indexed_file(
         self, model_id: str
@@ -743,13 +751,17 @@ class PVCStorage(StorageInterface):
                     allocated,
                     prediction_id,
                     background_size,
+                    allow_clamped=attempt > 0,
                 )
-            except _IndexStaleError:
+            except _IndexStaleError as stale:
                 if attempt:
                     logger.warning(
                         "explainer index still disagrees with data for model=%s; "
                         "falling back to scan",
                         model_id,
+                    )
+                    self._mark_rebuild_futile(
+                        input_dataset, stale.rows if stale.rows is not None else 0
                     )
                     return None
                 if not self._index_writable(input_dataset):
@@ -771,50 +783,80 @@ class PVCStorage(StorageInterface):
         allocated: str,
         prediction_id: str,
         background_size: int,
+        *,
+        allow_clamped: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, list[str]] | None:
         """Read one explanation, preferring the write-capable open for sorting."""
         async with self.get_lock(input_dataset):
             try:
                 with H5PYContext(self, input_dataset, "a") as db:
                     return self._explanation_rows_locked(
-                        db, allocated, prediction_id, background_size
+                        db,
+                        input_dataset,
+                        allocated,
+                        prediction_id,
+                        background_size,
+                        allow_clamped=allow_clamped,
                     )
             except OSError:
                 # Read-only mount: no lazy sort, fall back to a linear scan.
                 with H5PYContext(self, input_dataset, "r") as db:
                     return self._explanation_rows_locked(
                         db,
+                        input_dataset,
                         allocated,
                         prediction_id,
                         background_size,
                         read_only=True,
+                        allow_clamped=allow_clamped,
                     )
 
     def _explanation_rows_locked(  # noqa: PLR0911
         self,
         db: h5py.File,
+        input_dataset: str,
         allocated: str,
         prediction_id: str,
         background_size: int,
         *,
         read_only: bool = False,
+        allow_clamped: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, list[str]] | None:
         """Read one explanation's rows from an already-open file."""
         if allocated not in db:
             return None
+        dataset = db[allocated]
+        if dataset.dtype.kind == "V" or bool(dataset.attrs.get(BYTES_ATTRIBUTE, False)):
+            # Serialized input data: the scan path deserializes it. The index
+            # path must not serve raw gzip blobs as feature matrices.
+            return None
         # Read the count from this open, not from a value sampled before the lock:
         # a concurrent append must not make a stale index look current.
-        if pvc_index.read_stats(db).indexed_rows != int(db[allocated].shape[0]):
-            raise _IndexStaleError
-        if read_only:
-            target_row = pvc_index.scan_lookup(db, prediction_id)
-        else:
-            matches = pvc_index.lookup_all(db, prediction_id)
-            if len(matches) > 1:
-                # Ambiguous id: let the authoritative scan path raise the
-                # typed data error instead of serving an arbitrary row.
-                return None
-            target_row = matches[0] if matches else None
+        rows = int(db[allocated].shape[0])
+        indexed = pvc_index.read_stats(db).indexed_rows
+        if allow_clamped:
+            # After a rebuild that cannot reach the input row count
+            # (permanently short metadata), serve the clamped index as-is:
+            # ids inside its range hit; ids beyond miss and fall back to the
+            # scan. A leading index (> rows) is still corrupt.
+            if indexed > rows and not self._rebuild_is_futile(input_dataset, rows):
+                raise _IndexStaleError(rows)
+        elif indexed != rows and not self._rebuild_is_futile(input_dataset, rows):
+            raise _IndexStaleError(rows)
+        try:
+            if read_only:
+                target_row = pvc_index.scan_lookup(db, prediction_id)
+            else:
+                matches = pvc_index.lookup_all(db, prediction_id)
+                if len(matches) > 1:
+                    # Ambiguous id: let the authoritative scan path raise the
+                    # typed data error instead of serving an arbitrary row.
+                    return None
+                target_row = matches[0] if matches else None
+        except (UnicodeDecodeError, KeyError, ValueError):
+            # Corrupt id bytes: treat as a stale index; the caller rebuilds
+            # once, then falls back to the scan.
+            raise _IndexStaleError(int(db[allocated].shape[0])) from None
         if target_row is None:
             return None
         background_rows = pvc_index.organic_tail(db, target_row, background_size)
@@ -822,11 +864,6 @@ class PVCStorage(StorageInterface):
             # Match the scanning path, which rejects an explanation with no
             # organic background. Returning None lets the loader scan and raise
             # its typed data error instead of silently serving an empty background.
-            return None
-        dataset = db[allocated]
-        if dataset.dtype.kind == "V" or dataset.attrs.get(BYTES_ATTRIBUTE) is True:
-            # Serialized input data: the scan path deserializes it. The index
-            # path must not serve raw gzip blobs as feature matrices.
             return None
         # One gather: h5py needs increasing indices, so reorder in memory.
         wanted = [target_row, *background_rows]
