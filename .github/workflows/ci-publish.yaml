@@ -75,9 +75,15 @@ jobs:
         run: |
           git clone https://github.com/trustyai-explainability/trustyai-service-operator
           cd trustyai-service-operator
-          sed -i "s#quay.io/trustyai/trustyai-service:latest#${IMAGE}:${TAG}#" ./config/base/params.env
-          sed -i "s#quay.io/trustyai/trustyai-service:latest#${IMAGE}:${TAG}#" ./config/overlays/odh/params.env
-          sed -i "s#quay.io/trustyai/trustyai-service:latest#${IMAGE}:${TAG}#" ./config/overlays/rhoai/params.env
+          # Rewrite the service image regardless of which upstream repository
+          # name the operator currently pins, so the ODH overlay is covered too.
+          for params in \
+            ./config/base/params.env \
+            ./config/overlays/odh/params.env \
+            ./config/overlays/rhoai/params.env; do
+            sed -i -E "s#^trustyaiServiceImage=.*#trustyaiServiceImage=${IMAGE}:${TAG}#" "${params}"
+            grep -q "^trustyaiServiceImage=${IMAGE}:${TAG}$" "${params}"
+          done
           rm -Rf $(ls . | grep -v config)
           rm -Rf .gitignore .dockerignore .github .git .yamllint.yaml
           echo "## Automatically Generated Manifests for Service CI" > README.md
