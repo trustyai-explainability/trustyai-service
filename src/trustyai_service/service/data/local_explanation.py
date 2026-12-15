@@ -68,6 +68,11 @@ def _decode_id_value(value: object) -> str:
     return str(value)
 
 
+def _decode_text(value: object) -> str:
+    """Decode stored byte text while preserving ordinary string values."""
+    return _decode_id_value(value)
+
+
 def _decode_metadata_id(value: object) -> str:
     """Decode and validate one stored metadata prediction ID."""
     if isinstance(value, np.ndarray) and value.ndim == 0:
@@ -84,11 +89,6 @@ def _decode_metadata_id(value: object) -> str:
         msg = "Stored metadata contains an invalid prediction ID"
         raise LocalDataError(msg)
     return decoded
-
-
-def _decode_text(value: object) -> str:
-    """Decode stored byte text while preserving ordinary string values."""
-    return _decode_id_value(value)
 
 
 def _validate_metadata_row(row: np.ndarray) -> None:
@@ -358,7 +358,7 @@ async def _load_target_context(
         metadata_rows,
     )
     feature_names = [
-        _decode_text(name)
+        _decode_id_value(name)
         for name in await storage.get_aliased_column_names(input_dataset)
     ]
     if not feature_names or len(set(feature_names)) != len(feature_names):
