@@ -542,3 +542,27 @@ async def test_corrupt_index_row_values_trigger_rebuild_not_wrong_rows(
 
     # The corrupt view must not serve, and a rebuild recovers the truth.
     assert await storage.lookup_row(MODEL, ids[0]) == 0
+
+
+@pytest.mark.asyncio
+async def test_stale_index_serves_clamped_prefix(tmp_path: Path) -> None:
+    """A behind-the-data index is served as clamped prefix, not as an error."""
+    storage = _storage(tmp_path)
+    ids = await _write_model(storage)
+    await storage.rebuild_explainer_index(MODEL)
+
+    # Simulate an index that cannot be repaired: the rebuild becomes a no-op, so
+    # the retry observes the same disagreement.
+    async def noop_rebuild(_model_id: str) -> None:
+        return None
+
+    storage.rebuild_explainer_index = noop_rebuild  # type: ignore[method-assign]
+    # Appending rows the index has not seen makes it disagree with the data.
+    await storage.write_data(
+        f"{MODEL}{INPUT_SUFFIX}", np.zeros((1, len(FEATURES))), FEATURES
+    )
+
+    # The behind-the-data index is served as a clamped prefix: in-range ids
+    # resolve, out-of-range ids report a miss so callers fall back to scan.
+    assert await storage.explanation_rows(MODEL, ids[0], 2) is not None
+    assert await storage.explanation_rows(MODEL, "never-indexed-id", 2) is None

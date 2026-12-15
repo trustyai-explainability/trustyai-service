@@ -119,11 +119,18 @@ def test_index_path_raises_for_unknown_prediction(
         _load(storage, "does-not-exist")
 
 
-def test_scan_mode_is_still_the_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The read path stays on scanning unless the flag says otherwise."""
-    monkeypatch.delenv("TRUSTYAI_EXPLAINER_INDEX", raising=False)
+def test_scan_mode_remains_reachable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Scan stays available as a fallback via the environment variable."""
+    monkeypatch.setenv("TRUSTYAI_EXPLAINER_INDEX", "scan")
 
     assert feature_flags._index_mode() == "scan"
+
+
+def test_index_is_the_default_read_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The read path uses the index by default; scan stays available as a fallback."""
+    monkeypatch.delenv("TRUSTYAI_EXPLAINER_INDEX", raising=False)
+
+    assert feature_flags._index_mode() == "index"
 
 
 def test_backend_without_index_falls_back_to_scan(
@@ -426,3 +433,72 @@ async def test_permanently_short_metadata_does_not_rebuild_per_read(
     # The first read triggers one rebuild; the second is served without one.
     assert calls_after_first == 1
     assert calls == calls_after_first
+
+
+def _fallback_count(reason: str) -> float:
+    """Read the fallback counter for one reason label."""
+    from prometheus_client import REGISTRY  # noqa: PLC0415
+
+    value = REGISTRY.get_sample_value(
+        "trustyai_explanation_index_fallback_total", {"reason": reason}
+    )
+    return value or 0.0
+
+
+def test_unusable_index_falls_back_to_scan_and_is_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A storage that cannot use its index is scanned, not failed, and is visible."""
+    storage, prediction_id = asyncio.run(_seeded_storage(tmp_path))
+    monkeypatch.setattr(feature_flags, "EXPLAINER_INDEX_MODE", "index")
+    before = _fallback_count("unusable")
+
+    async def unusable(*_args: object, **_kwargs: object) -> None:
+        from trustyai_service.service.data.storage.storage_interface import (  # noqa: PLC0415
+            IndexUnusableError,
+        )
+
+        message = "index unusable"
+        raise IndexUnusableError(message)
+
+    monkeypatch.setattr(storage, "explanation_rows", unusable)
+    result = _load(storage, prediction_id)
+
+    # The scan path produced a real explanation despite the broken index.
+    assert result.feature_names
+    assert _fallback_count("unusable") == before + 1
+
+
+def test_backend_without_capability_is_counted_as_unsupported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A backend that predates the capability is scanned and reported as such."""
+    storage, prediction_id = asyncio.run(_seeded_storage(tmp_path))
+    monkeypatch.setattr(feature_flags, "EXPLAINER_INDEX_MODE", "index")
+    monkeypatch.delattr(type(storage), "explanation_rows", raising=False)
+    before = _fallback_count("unsupported")
+
+    assert _load(storage, prediction_id).feature_names
+    assert _fallback_count("unsupported") == before + 1
+
+
+def test_fallback_metric_series_exist_at_import() -> None:
+    """The labeled fallback series are materialized at import, not lazily."""
+    from prometheus_client import REGISTRY  # noqa: PLC0415
+
+    assert (
+        REGISTRY.get_sample_value(
+            "trustyai_explanation_index_fallback_total", {"reason": "unsupported"}
+        )
+        is not None
+    )
+    assert (
+        REGISTRY.get_sample_value(
+            "trustyai_explanation_index_fallback_total", {"reason": "unusable"}
+        )
+        is not None
+    )
+    assert (
+        REGISTRY.get_sample_value("trustyai_explanation_index_rebuild_total")
+        is not None
+    )

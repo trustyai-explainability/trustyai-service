@@ -18,6 +18,9 @@ from trustyai_service.service.constants import (
     METADATA_TIMESTAMP_COL,
 )
 from trustyai_service.service.data.storage import get_global_storage_interface
+from trustyai_service.service.data.storage.storage_interface import (
+    IndexUnusableError,
+)
 from trustyai_service.service.data.synthetic_tags import is_synthetic_tag
 from trustyai_service.service.explainers.local import metrics
 from trustyai_service.service.explainers.local.error_mapping import (
@@ -410,12 +413,9 @@ async def load_local_explanation_data(
                     model_id,
                     exc_info=exc,
                 )
+                metrics.record_index_fallback("unusable")
                 indexed = None
             if indexed is not None:
-                if mode != "shadow":
-                    # In shadow mode the scan below records the cost of the
-                    # shadow read; in pure index mode a zero records the hit.
-                    metrics.record_index_hit()
                 if mode == "shadow":
                     try:
                         scanned = await _load_by_scanning(
@@ -436,6 +436,10 @@ async def load_local_explanation_data(
                         metrics.record_scan(0)
                     else:
                         _compare_index_and_scan(indexed=indexed, scanned=scanned)
+                else:
+                    # Pure index mode: a zero records the hit; shadow mode
+                    # records the comparison scan's rows_scanned instead.
+                    metrics.record_index_hit()
                 return indexed
 
         return await _load_by_scanning(
@@ -456,15 +460,28 @@ async def _load_from_index(
     Returns None when the backend does not implement the capability, so the caller
     can fall back to scanning.
     """
+    explanation_rows = getattr(storage, "explanation_rows", None)
+    if not callable(explanation_rows):
+        # Duck-typed test doubles and older third-party backends may predate the
+        # capability; treat them as scan-only rather than raising AttributeError.
+        metrics.record_index_fallback("unsupported")
+        return None
     try:
-        rows = await storage.explanation_rows(
-            model_id, prediction_id, max_background_rows
-        )
+        rows = await explanation_rows(model_id, prediction_id, max_background_rows)
     except NotImplementedError:
+        metrics.record_index_fallback("unsupported")
+        return None
+    except IndexUnusableError:
+        # The index could not prove where the row is; the scan still can.
+        metrics.record_index_fallback("unusable")
         return None
     if rows is None:
         # A lagging index can miss an ID that the scan path still resolves. Let
         # the caller scan rather than turning an index miss into a 404.
+        # Deliberately uncounted: this covers both a genuinely missing prediction
+        # id and an index that silently cannot answer; flat fallback_total means
+        # "the learnable causes", and rows_scanned remains the signal for this
+        # class. See PR #477 for the accepted trade-off.
         return None
     instance, background, feature_names = rows
     feature_names = [str(name) for name in feature_names]
