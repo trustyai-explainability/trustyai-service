@@ -357,3 +357,49 @@ async def test_index_path_non_finite_input_matches_scan(
             await loader_module.load_local_explanation_data(
                 MODEL, prediction_id, BACKGROUND, storage_interface=storage
             )
+
+
+@pytest.mark.asyncio
+async def test_permanently_short_metadata_does_not_rebuild_per_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prefix-short metadata is served from the clamped index, no rebuild loop."""
+    storage = PVCStorage(data_directory=str(tmp_path), data_file="loader.hdf5")
+    inputs = np.arange(3 * len(FEATURES), dtype=np.float64).reshape(3, len(FEATURES))
+    await storage.write_data(f"{MODEL}{INPUT_SUFFIX}", inputs, FEATURES)
+    # Metadata is a prefix of the input rows: the index can cover rows 0..1;
+    # row 2 has no metadata and is simply not in the index.
+    metadata = [
+        ["pred-0", "2026-01-01T00:00:00", 0.0, []],
+        ["pred-2", "2026-01-01T00:00:02", 2.0, []],
+    ]
+    await storage.write_data(
+        f"{MODEL}{METADATA_SUFFIX}", np.array(metadata, dtype=object), METADATA_COLUMNS
+    )
+
+    calls = 0
+    original_rebuild = storage.rebuild_explainer_index
+
+    async def counting_rebuild(*args: object, **kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        return await original_rebuild(*args, **kwargs)
+
+    monkeypatch.setattr(storage, "rebuild_explainer_index", counting_rebuild)
+    monkeypatch.setattr(feature_flags, "EXPLAINER_INDEX_MODE", "index")
+
+    async def load_row0() -> tuple[object, object]:
+        result = await load_local_explanation_data(
+            MODEL, "pred-2", BACKGROUND, storage_interface=storage
+        )
+        return result.instance, result.background
+
+    first_instance, _ = await load_row0()
+    calls_after_first = calls
+    second_instance, _ = await load_row0()
+
+    np.testing.assert_array_equal(first_instance, np.asarray([2.0, 3.0]))
+    np.testing.assert_array_equal(second_instance, np.asarray([2.0, 3.0]))
+    # The first read triggers one rebuild; the second is served without one.
+    assert calls_after_first == 1
+    assert calls == calls_after_first
