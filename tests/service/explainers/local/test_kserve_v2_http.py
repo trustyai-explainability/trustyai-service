@@ -3012,6 +3012,40 @@ def test_int_inputs_reject_nonfinite_long_double_extremes(
 ) -> None:
     """Reject longdouble infinities at the pre-conversion gate, not on the wire."""
     posts: list[object] = []
+
+    class Client:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def get(self, _url: str, **_kwargs: object) -> _ProviderResponse:
+            return _ProviderResponse(
+                _metadata_payload(
+                    inputs=[{"name": "features", "datatype": "INT64", "shape": [-1, 1]}]
+                )
+            )
+
+        def post(self, _url: str, **kwargs: object) -> _ProviderResponse:
+            posts.append(kwargs["json"])
+            return _ProviderResponse(_output_payload(shape=[1, 1], data=[0]))
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(provider_module, "_load_http_client", lambda: Client)
+    provider = KServeV2HttpPredictionProvider.connect(
+        _provider_spec(), _provider_transport(), timeout_seconds=2.0
+    )
+
+    try:
+        with pytest.raises(ProviderInvalidRequestError, match=r"finite|out of range"):
+            provider.predict(
+                np.asarray([[np.longdouble("1e400")]], dtype=np.longdouble)
+            )
+        assert posts == []
+    finally:
+        provider.close()
+
+
 def test_parse_metadata_can_report_an_empty_contract() -> None:
     """Return no contract only when the caller explicitly allows an empty one."""
     payload = {"name": "model", "versions": ["v1"], "inputs": [], "outputs": []}
@@ -3129,14 +3163,6 @@ def test_connect_uses_fallback_metadata_for_empty_metadata(
 
         def get(self, _url: str, **_kwargs: object) -> _ProviderResponse:
             return _ProviderResponse(
-                _metadata_payload(
-                    inputs=[{"name": "features", "datatype": "INT64", "shape": [-1, 1]}]
-                )
-            )
-
-        def post(self, _url: str, **kwargs: object) -> _ProviderResponse:
-            posts.append(kwargs := kwargs["json"])
-            return _ProviderResponse(_output_payload(shape=[1, 1], data=[0]))
                 {"name": "model", "versions": ["v1"], "inputs": [], "outputs": []}
             )
 
@@ -3159,18 +3185,24 @@ def test_connect_uses_fallback_metadata_for_empty_metadata(
             return None
 
     monkeypatch.setattr(provider_module, "_load_http_client", lambda: Client)
+    fallback = PredictionMetadata("features", "predict", "FP64", "FP64", (-1, 2), (-1,))
     provider = KServeV2HttpPredictionProvider.connect(
-        _provider_spec(), _provider_transport(), timeout_seconds=2.0
+        _provider_spec(input_name="features", output_name="predict"),
+        _provider_transport(),
+        timeout_seconds=2.0,
+        fallback_metadata=fallback,
     )
 
     try:
-        with pytest.raises(ProviderInvalidRequestError, match=r"finite|out of range"):
-            provider.predict(
-                np.asarray([[np.longdouble("1e400")]], dtype=np.longdouble)
-            )
-        assert posts == []
+        assert provider.metadata_source == "request_fallback"
+        result = provider.predict(np.asarray([[1.0, 2.0]]), timeout_seconds=1.0)
     finally:
         provider.close()
+
+    assert result.shape == (1, 2)
+    inputs = cast("list[dict[str, object]]", posts[0]["inputs"])
+    assert inputs[0]["name"] == "features"
+    assert inputs[0]["datatype"] == "FP64"
 
 
 def test_int_inputs_reject_values_beyond_int64_range(
@@ -3276,24 +3308,6 @@ def test_zero_row_predict_rejects_non_numeric_dtypes(
             provider.predict(np.empty((0, 3), dtype=object))
     finally:
         provider.close()
-    fallback = PredictionMetadata("features", "predict", "FP64", "FP64", (-1, 2), (-1,))
-    provider = KServeV2HttpPredictionProvider.connect(
-        _provider_spec(input_name="features", output_name="predict"),
-        _provider_transport(),
-        timeout_seconds=2.0,
-        fallback_metadata=fallback,
-    )
-
-    try:
-        assert provider.metadata_source == "request_fallback"
-        result = provider.predict(np.asarray([[1.0, 2.0]]), timeout_seconds=1.0)
-    finally:
-        provider.close()
-
-    assert result.shape == (1, 2)
-    inputs = cast("list[dict[str, object]]", posts[0]["inputs"])
-    assert inputs[0]["name"] == "features"
-    assert inputs[0]["datatype"] == "FP64"
 
 
 def test_connect_reports_missing_names_for_empty_metadata(
@@ -3382,6 +3396,13 @@ def test_fallback_batch_size_uses_the_input_width_as_a_response_estimate(
     metadata = _metadata(input_shape=(-1, 2), output_shape=(-1,))
 
     assert codec.max_rows_per_request(metadata, fallback_output=True) == 2
+
+
+def test_fallback_batch_size_is_capped_at_1024_rows() -> None:
+    """Bound a fallback batch even when the input width estimate allows more."""
+    metadata = PredictionMetadata("features", "predict", "FP64", "FP64", (-1, 2), (-1,))
+
+    assert codec.max_rows_per_request(metadata, fallback_output=True) == 1024
 
 
 def test_fallback_does_not_engage_for_partial_declared_metadata() -> None:
