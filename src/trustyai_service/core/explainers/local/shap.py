@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib import import_module, util
@@ -15,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_BOOTSTRAP_SAMPLES = 10
 _CENTROID_CAP_FACTOR = 0.5
-_SHAP_WORKING_MATRIX_COUNT = 5
+_SHAP_WORKING_MATRIX_COUNT = 7
 _BACKGROUND_COPY_COUNT = 3
 _SHAP_ALLOCATION_BUDGET_BYTES = 512 * 1024 * 1024
 _FLOAT_BYTES = np.dtype(np.float64).itemsize
@@ -32,6 +33,13 @@ _MAX_NUM_FEATURES_TEXT = str(_MAX_NUM_FEATURES_REGULARIZER)
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
+# shap samples coalitions through NumPy's legacy *global* RNG, which is shared
+# by every worker thread in the process. Seeding must hold for the entire
+# seeded region (including the shap call), or concurrent same-seed runs
+# interleave draws and silently diverge. This is why the context manager
+# yields under the lock and restores the state on exit.
+_SHAP_SEED_LOCK = threading.Lock()
+
 
 @contextmanager
 def _seeded_global_rng(seed: int | None) -> Iterator[None]:
@@ -39,18 +47,22 @@ def _seeded_global_rng(seed: int | None) -> Iterator[None]:
 
     KernelSHAP samples coalitions through ``np.random.{choice,permutation}``;
     nothing in shap consumes ``SeedSequence``. Save and restore the global
-    state so concurrent callers do not observe or keep the seed.
+    state under a module-level lock so concurrent same-seed runs do not
+    interleave random draws across threads. The lock is held only for the
+    seeded region (seed -> shap -> restore); callers outside the region are
+    unaffected.
     """
     if seed is None:
         yield
         return
-    # shap's coalition sampling reads NumPy's legacy global RNG only
-    state = np.random.get_state()  # noqa: NPY002
-    np.random.seed(int(seed))  # noqa: NPY002
-    try:
-        yield
-    finally:
-        np.random.set_state(state)  # noqa: NPY002
+    with _SHAP_SEED_LOCK:
+        # shap's coalition sampling reads NumPy's legacy global RNG only
+        state = np.random.get_state()  # noqa: NPY002
+        np.random.seed(int(seed))  # noqa: NPY002
+        try:
+            yield
+        finally:
+            np.random.set_state(state)  # noqa: NPY002
 
 
 def _optional_module_available(module_name: str) -> bool:
@@ -282,9 +294,11 @@ def _validate_allocation_budget(
     centroid_bytes = n_centroids * feature_count * _FLOAT_BYTES
     # np.tile'd synthetic coalition matrix (this is the term the old budget knew)
     synthetic_bytes = n_centroids * n_samples * feature_count * _FLOAT_BYTES
-    # KernelSHAP also holds, alongside the synthetic matrix: the coalition
-    # mask matrix, mask_aug (twice the rows), WX, and etmp. Measured against
-    # shap 0.52.0 _kernel.py, the working set is about five wide matrices.
+    # KernelSHAP also holds, alongside the synthetic matrix: StandardScaler's
+    # copy of mask_aug, mask_aug itself, WX and etmp, plus LassoLarsIC's
+    # copy_X Fortran copy (the default `auto` regularizer takes that path).
+    # Measured against shap 0.52.0 _kernel.py and sklearn's lars_path, the
+    # working set is about seven wide matrices.
     shap_working_bytes = (
         _SHAP_WORKING_MATRIX_COUNT * n_samples * feature_count * _FLOAT_BYTES
     )
