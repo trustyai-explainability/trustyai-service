@@ -51,6 +51,44 @@ class StorageInterface(ABC):
             *(self.write_data(name, rows, columns) for name, rows, columns in datasets)
         )
 
+    async def data_version(self, model_id: str) -> int:
+        """Return a monotonically increasing version for a model's stored data.
+
+        Bumped on ingest. Read paths use it as a cache key so a stale entry can
+        never be served; backends without an index return 0.
+        """
+        del model_id
+        return 0
+
+    async def lookup_row(self, model_id: str, prediction_id: str) -> int | None:
+        """Return the row index for a prediction id, or None if it cannot resolve it.
+
+        Backends without an index return None so callers fall back to scanning.
+        """
+        del model_id, prediction_id
+        return None
+
+    async def read_rows(self, dataset_name: str, rows: list[int]) -> np.ndarray:
+        """Read the given row indices from a dataset, preserving their order.
+
+        Backends without a gather primitive raise NotImplementedError so callers
+        can fall back rather than silently reading the wrong rows.
+        """
+        del dataset_name, rows
+        raise NotImplementedError
+
+    async def organic_tail(
+        self, model_id: str, exclude_row: int | None, count: int
+    ) -> list[int]:
+        """Return up to `count` newest organic row indices, excluding one row.
+
+        Backends without an index raise NotImplementedError so callers fall
+        back to the linear scan instead of silently serving an empty
+        background.
+        """
+        del model_id, exclude_row, count
+        raise NotImplementedError
+
     @abstractmethod
     async def read_data(
         self, dataset_name: str, start_row: int | None = None, n_rows: int | None = None
