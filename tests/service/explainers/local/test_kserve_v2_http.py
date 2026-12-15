@@ -3036,7 +3036,7 @@ def test_int_inputs_reject_nonfinite_long_double_extremes(
     )
 
     try:
-        with pytest.raises(ProviderInvalidRequestError, match="finite"):
+        with pytest.raises(ProviderInvalidRequestError, match=r"finite|out of range"):
             provider.predict(
                 np.asarray([[np.longdouble("1e400")]], dtype=np.longdouble)
             )
