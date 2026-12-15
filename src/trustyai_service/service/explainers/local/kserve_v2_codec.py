@@ -274,8 +274,19 @@ def _validate_integer_range(
         minimum_integer = int(minimum)
         maximum_integer = int(maximum)
     except (OverflowError, ValueError):
-        # Numeric validation below rejects non-finite values before serialization.
-        return
+        # The extremum is inf or NaN (as a Python float64). Such values are not
+        # finite and can never reach the wire; reject here rather than relying on
+        # the later finiteness check, so INT/UINT inputs cannot wrap on cast.
+        message = (
+            "Model inputs must be finite"
+            if direction == "request"
+            else "model outputs must be finite"
+        )
+        (
+            _invalid_request(message)
+            if direction == "request"
+            else _invalid_response(message)
+        )
     bits = int(datatype.removeprefix("UINT").removeprefix("INT"))
     lower = 0 if datatype.startswith("UINT") else -(2 ** (bits - 1))
     upper = 2**bits - 1 if datatype.startswith("UINT") else 2 ** (bits - 1) - 1

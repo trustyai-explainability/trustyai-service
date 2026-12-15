@@ -3004,3 +3004,147 @@ def test_inference_contract_statuses_are_mapped_by_the_codec(
     with pytest.raises(ProviderUnavailableError):
         provider.predict(np.ones((1, 3)))
     provider.close()
+
+
+def test_int_inputs_reject_nonfinite_long_double_extremes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject longdouble infinities at the pre-conversion gate, not on the wire."""
+    posts: list[object] = []
+
+    class Client:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def get(self, _url: str, **_kwargs: object) -> _ProviderResponse:
+            return _ProviderResponse(
+                _metadata_payload(
+                    inputs=[{"name": "features", "datatype": "INT64", "shape": [-1, 1]}]
+                )
+            )
+
+        def post(self, _url: str, **kwargs: object) -> _ProviderResponse:
+            posts.append(kwargs := kwargs["json"])
+            return _ProviderResponse(_output_payload(shape=[1, 1], data=[0]))
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(provider_module, "_load_http_client", lambda: Client)
+    provider = KServeV2HttpPredictionProvider.connect(
+        _provider_spec(), _provider_transport(), timeout_seconds=2.0
+    )
+
+    try:
+        with pytest.raises(ProviderInvalidRequestError, match="finite"):
+            provider.predict(
+                np.asarray([[np.longdouble("1e400")]], dtype=np.longdouble)
+            )
+        assert posts == []
+    finally:
+        provider.close()
+
+
+def test_int_inputs_reject_values_beyond_int64_range(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject values beyond the INT64 range before any inference call."""
+    posts: list[object] = []
+
+    class Client:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def get(self, _url: str, **_kwargs: object) -> _ProviderResponse:
+            return _ProviderResponse(
+                _metadata_payload(
+                    inputs=[{"name": "features", "datatype": "INT64", "shape": [-1, 1]}]
+                )
+            )
+
+        def post(self, _url: str, **kwargs: object) -> _ProviderResponse:
+            posts.append(kwargs := kwargs["json"])
+            return _ProviderResponse(_output_payload(shape=[1, 1], data=[0]))
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(provider_module, "_load_http_client", lambda: Client)
+    provider = KServeV2HttpPredictionProvider.connect(
+        _provider_spec(), _provider_transport(), timeout_seconds=2.0
+    )
+
+    try:
+        with pytest.raises(ProviderInvalidRequestError, match="out of range"):
+            provider.predict(np.asarray([[9.3e18]]))
+        assert posts == []
+    finally:
+        provider.close()
+
+
+def test_float_inputs_reject_long_double_overflow_to_float64(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject longdouble values that cannot survive float64 serialization."""
+    posts: list[object] = []
+
+    class Client:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def get(self, _url: str, **_kwargs: object) -> _ProviderResponse:
+            return _ProviderResponse(
+                _metadata_payload(
+                    inputs=[{"name": "features", "datatype": "FP64", "shape": [-1, 1]}]
+                )
+            )
+
+        def post(self, _url: str, **kwargs: object) -> _ProviderResponse:
+            posts.append(kwargs := kwargs["json"])
+            return _ProviderResponse(_output_payload(shape=[1, 1], data=[0.0]))
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(provider_module, "_load_http_client", lambda: Client)
+    provider = KServeV2HttpPredictionProvider.connect(
+        _provider_spec(), _provider_transport(), timeout_seconds=2.0
+    )
+
+    try:
+        # On platforms where longdouble == float64 this is rejected by the
+        # finiteness gate; on x86_64 (80-bit longdouble) the encode path
+        # rejects it at the float64 wire conversion instead. Either way the
+        # request must fail before reaching the model.
+        with pytest.raises(ProviderInvalidRequestError):
+            provider.predict(np.asarray([[np.longdouble("1e400")]]))
+        assert posts == []
+    finally:
+        provider.close()
+
+
+def test_zero_row_predict_rejects_non_numeric_dtypes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject object-dtype empty batches instead of serving empty success."""
+
+    class Client:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def get(self, _url: str, **_kwargs: object) -> _ProviderResponse:
+            return _ProviderResponse(_metadata_payload())
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(provider_module, "_load_http_client", lambda: Client)
+    provider = KServeV2HttpPredictionProvider.connect(
+        _provider_spec(), _provider_transport(), timeout_seconds=2.0
+    )
+
+    try:
+        with pytest.raises(ProviderInvalidRequestError):
+            provider.predict(np.empty((0, 3), dtype=object))
+    finally:
+        provider.close()
