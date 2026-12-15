@@ -416,10 +416,6 @@ async def load_local_explanation_data(
                 metrics.record_index_fallback("unusable")
                 indexed = None
             if indexed is not None:
-                if mode != "shadow":
-                    # In shadow mode the scan below records the cost of the
-                    # shadow read; in pure index mode a zero records the hit.
-                    metrics.record_index_hit()
                 if mode == "shadow":
                     try:
                         scanned = await _load_by_scanning(
@@ -440,6 +436,10 @@ async def load_local_explanation_data(
                         metrics.record_scan(0)
                     else:
                         _compare_index_and_scan(indexed=indexed, scanned=scanned)
+                else:
+                    # Pure index mode: a zero records the hit; shadow mode
+                    # records the comparison scan's rows_scanned instead.
+                    metrics.record_index_hit()
                 return indexed
 
         return await _load_by_scanning(
