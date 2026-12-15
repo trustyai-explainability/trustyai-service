@@ -1258,6 +1258,16 @@ def _output_width(shape: tuple[int, ...]) -> int:
     return shape[1]
 
 
+def _empty_predict(metadata: PredictionMetadata, values: np.ndarray) -> np.ndarray:
+    """Return an empty output matrix for a zero-row input, validating dtype."""
+    if values.dtype.kind not in "biuf":
+        _invalid_request("Model inputs must be a finite numeric matrix")
+    # Nothing to send: fixed or dynamic shapes alike return an empty result
+    # without a model call. Do not "validate" an empty batch through
+    # encode_request; fixed rank-one shapes reject row 0.
+    return np.empty((0, _output_width(metadata.output_shape)))
+
+
 class KServeV2HttpPredictionProvider(PredictionProvider):
     """One synchronous, metadata-negotiated KServe V2 provider."""
 
@@ -1452,10 +1462,7 @@ class KServeV2HttpPredictionProvider(PredictionProvider):
         deadline = time.monotonic() + effective_timeout
 
         if values.shape[0] == 0:
-            # Nothing to send: fixed or dynamic shapes alike return an empty
-            # result without a model call. Do not "validate" an empty batch
-            # through encode_request; fixed rank-one shapes reject row 0.
-            return np.empty((0, _output_width(self._metadata.output_shape)))
+            return _empty_predict(self._metadata, values)
 
         batch_size = self._batch_size()
         outputs: list[np.ndarray] = []
