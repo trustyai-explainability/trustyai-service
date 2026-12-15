@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import inspect
 import subprocess
 import sys
@@ -1123,3 +1124,28 @@ def test_validate_inputs_rejects_non_numeric_arrays() -> None:
             np.asarray([["1.5", "2.0"]]),
             np.asarray(["1.5", "2.0"]),
         )
+
+
+def test_seeded_shap_result_is_bit_identical_under_concurrent_calls() -> None:
+    """Concurrent same-seed calls agree with the serial baseline, bit for bit."""
+    background, instance = _background_and_instance()
+    prediction = float(_regression_predict(instance.reshape(1, -1))[0])
+    kwargs = {
+        "instance_prediction": prediction,
+        "n_samples": 12,
+        "link": "identity",
+        "l1_reg": "bic",
+        "seed": 7,
+    }
+    serial = compute_shap_result(background, instance, _regression_predict, **kwargs)
+
+    def call() -> object:
+        return compute_shap_result(
+            background, instance, _regression_predict, **kwargs
+        ).values
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: call(), range(8)))
+
+    for values in results:
+        np.testing.assert_array_equal(values, serial.values)
