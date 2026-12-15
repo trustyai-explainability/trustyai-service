@@ -135,6 +135,30 @@ def _admission() -> _Admission:
     return state
 
 
+def _hold_slot_until_thread_exits[T](task: asyncio.Task[T], state: _Admission) -> None:
+    """Hold the admission slot until the underlying thread exits.
+
+    Bridge creation can fail, leaving no observer to hold the slot or consume
+    the thread's exception. Return the slot only when the thread finishes, and
+    log the exception it raised, so a failing worker is neither invisible nor
+    able to consume capacity early.
+    """
+
+    def _finish(done: asyncio.Task[T]) -> None:
+        state.slots.put_nowait(None)
+        try:
+            error = done.exception()
+        except asyncio.CancelledError:
+            return
+        if error is not None:
+            logger.warning(
+                "local explainer worker raised after bridge creation failed: %s",
+                type(error).__name__,
+            )
+
+    task.add_done_callback(_finish)
+
+
 async def run_local_worker[T](function: Callable[[], T], duration: float) -> T:
     """Run a synchronous explanation in a thread under bounded admission.
 
@@ -193,23 +217,7 @@ async def run_local_worker[T](function: Callable[[], T], duration: float) -> T:
         bridge_task = asyncio.create_task(bridge())
     except BaseException:
         if task is not None:
-            # Bridge creation failed, so no observer exists to hold the slot
-            # or consume the thread's exception. Hold the slot until the
-            # thread exits, return it then, and log the exception.
-            def _finish(done: asyncio.Task[T]) -> None:
-                state.slots.put_nowait(None)
-                try:
-                    error = done.exception()
-                except asyncio.CancelledError:
-                    return
-                if error is not None:
-                    logger.warning(
-                        "local explainer worker raised after bridge creation "
-                        "failed: %s",
-                        type(error).__name__,
-                    )
-
-            task.add_done_callback(_finish)
+            _hold_slot_until_thread_exits(task, state)
         else:
             state.slots.put_nowait(None)
         raise
