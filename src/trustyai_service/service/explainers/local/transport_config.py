@@ -56,12 +56,13 @@ def _has_unsafe_allowlist_character(value: str) -> bool:
     )
 
 
-def _has_unsafe_url_character(value: str) -> bool:
-    """Return whether a URL contains whitespace or control characters."""
+def has_unsafe_url_character(value: str) -> bool:
+    """Return whether a URL component contains unsafe raw characters."""
     return any(
         ord(character) < _CONTROL_CHAR_LIMIT
         or ord(character) == _DEL_CHAR
         or character.isspace()
+        or character in {"\\", "%"}
         for character in value
     )
 
@@ -131,7 +132,7 @@ def normalize_host_allowlist(value: str | Iterable[str]) -> frozenset[str]:
 
 def _url_authority(url: str) -> tuple[str, int] | None:
     """Extract a normalized HTTP(S) URL authority for policy matching."""
-    if not isinstance(url, str) or _has_unsafe_url_character(url):
+    if not isinstance(url, str) or has_unsafe_url_character(url):
         return None
     try:
         parsed = urlsplit(url)
