@@ -545,12 +545,8 @@ async def test_corrupt_index_row_values_trigger_rebuild_not_wrong_rows(
 
 
 @pytest.mark.asyncio
-async def test_stale_index_twice_is_unusable_not_missing(tmp_path: Path) -> None:
-    """An index that cannot be repaired is reported as unusable, not as a missing id."""
-    from trustyai_service.service.data.storage.storage_interface import (  # noqa: PLC0415
-        IndexUnusableError,
-    )
-
+async def test_stale_index_serves_clamped_prefix(tmp_path: Path) -> None:
+    """A behind-the-data index is served as clamped prefix, not as an error."""
     storage = _storage(tmp_path)
     ids = await _write_model(storage)
     await storage.rebuild_explainer_index(MODEL)
@@ -566,6 +562,7 @@ async def test_stale_index_twice_is_unusable_not_missing(tmp_path: Path) -> None
         f"{MODEL}{INPUT_SUFFIX}", np.zeros((1, len(FEATURES))), FEATURES
     )
 
-    with pytest.raises(IndexUnusableError):
-        await storage.explanation_rows(MODEL, ids[0], 2)
-
+    # The behind-the-data index is served as a clamped prefix: in-range ids
+    # resolve, out-of-range ids report a miss so callers fall back to scan.
+    assert await storage.explanation_rows(MODEL, ids[0], 2) is not None
+    assert await storage.explanation_rows(MODEL, "never-indexed-id", 2) is None
