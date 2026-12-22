@@ -938,6 +938,7 @@ def _provider_transport(
             frozenset({"model.example"}) if allowed_hosts is None else allowed_hosts
         ),
         max_batch_size=max_batch_size,
+        headers_are_sensitive=False,
     )
 
 
@@ -981,10 +982,10 @@ def test_predict_rejects_longdouble_integer_overflow_before_post(
         provider.close()
 
 
-def test_predict_returns_empty_output_for_zero_rows_on_fixed_shape(
+def test_predict_rejects_zero_rows_for_fixed_shape(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Return an empty matrix instead of raising for fixed rank-one inputs."""
+    """Reject an empty batch that cannot satisfy a fixed tensor shape."""
     posts: list[object] = []
 
     class Client:
@@ -1012,8 +1013,8 @@ def test_predict_returns_empty_output_for_zero_rows_on_fixed_shape(
     )
 
     try:
-        output = provider.predict(np.empty((0, 3), dtype=np.float64))
-        assert output.shape == (0, 1)
+        with pytest.raises(ProviderInvalidRequestError):
+            provider.predict(np.empty((0, 3), dtype=np.float64))
         assert posts == []
     finally:
         provider.close()
@@ -3148,3 +3149,75 @@ def test_zero_row_predict_rejects_non_numeric_dtypes(
             provider.predict(np.empty((0, 3), dtype=object))
     finally:
         provider.close()
+
+
+def test_nat64_embedded_restricted_ipv4_is_rejected() -> None:
+    """NAT64 addresses must be checked against their embedded IPv4 endpoint."""
+    assert transport_config_module._is_restricted_address("64:ff9b::a9fe:a9fe")
+    assert transport_config_module._is_restricted_address("64:ff9b::7f00:1")
+    assert not transport_config_module._is_restricted_address("64:ff9b::808:808")
+
+
+def test_dns_nat64_answer_is_rejected_by_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A DNS answer embedding metadata IPv4 must not be pinnable."""
+
+    def fake_resolve(_host: str, _port: int, _timeout: object) -> list[object]:
+        return [(10, 1, 6, "", ("64:ff9b::a9fe:a9fe", 80, 0, 0))]
+
+    monkeypatch.setattr(transport_config_module, "_resolve_hostname", fake_resolve)
+    with pytest.raises(ProviderInvalidRequestError):
+        transport_config_module.resolve_outbound_addresses("http://model.example")
+
+
+def test_custom_headers_are_sensitive_by_default() -> None:
+    """Arbitrary header names must not bypass the TLS credential gate."""
+    for header in ("X-Auth-Token", "Api-Key", "Authentication"):
+        with pytest.raises(ProviderConfigurationError):
+            HttpTransportConfig(
+                headers={header: "secret"},
+                verify=False,
+                allowed_hosts=frozenset({"model.example"}),
+            )
+        config = HttpTransportConfig(
+            headers={header: "secret"},
+            allowed_hosts=frozenset({"model.example"}),
+        )
+        assert config.has_sensitive_credentials
+
+
+def test_explicit_non_sensitive_headers_can_opt_out() -> None:
+    """A deployment can mark known non-credential headers as non-sensitive."""
+    config = HttpTransportConfig(
+        headers={"X-Deployment": "yes"},
+        verify=False,
+        headers_are_sensitive=False,
+    )
+    assert not config.has_sensitive_credentials
+
+    with pytest.raises(ProviderConfigurationError):
+        HttpTransportConfig(
+            headers={"Authorization": "Bearer secret"},
+            verify=False,
+            headers_are_sensitive=False,
+        )
+
+
+def test_malformed_unicode_model_name_is_a_typed_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lone surrogate must not escape as UnicodeEncodeError."""
+    monkeypatch.setattr(provider_module, "_load_http_client", lambda: object)
+    with pytest.raises(ProviderInvalidRequestError):
+        KServeV2HttpPredictionProvider.connect(
+            _provider_spec(model_name="\ud800"),
+            _provider_transport(),
+            timeout_seconds=2.0,
+        )
+
+
+def test_huge_timeout_is_a_typed_configuration_error() -> None:
+    """A timeout too large for float conversion must not leak OverflowError."""
+    with pytest.raises(ProviderConfigurationError):
+        provider_module._validate_connect_timeout(10**1000)

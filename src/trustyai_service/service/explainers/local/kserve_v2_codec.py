@@ -495,6 +495,26 @@ def encode_request(
     return body
 
 
+def validate_empty_request(
+    metadata: PredictionMetadata,
+    inputs: np.ndarray,
+) -> None:
+    """Validate a zero-row input against the negotiated tensor contract."""
+    _validate_numeric_datatype(metadata.input_datatype, direction="request")
+    _validate_metadata_shape(metadata.input_shape, max_elements=_MAX_REQUEST_ELEMENTS)
+    values = _numeric_matrix(inputs, metadata.input_datatype, direction="request")
+    if values.ndim != _MATRIX_RANK or values.shape[0] != 0:
+        _invalid_request("Model inputs must be a finite numeric matrix")
+    if values.dtype.kind == "b" and metadata.input_datatype != "BOOL":
+        _reject_boolean_values(direction="request")
+    row_shape = _input_row_shape(metadata.input_shape)
+    expected_width = 1 if not row_shape else row_shape[0]
+    if values.shape[1] != expected_width:
+        _invalid_request("Input feature width does not match model metadata")
+    if requires_single_row(metadata.input_shape):
+        _invalid_request("Fixed model tensor shape requires one input row")
+
+
 def _validate_status(response: BoundedResponse) -> None:
     """Map HTTP status failures at the provider boundary."""
     status_code = getattr(response, "status_code", None)
@@ -687,9 +707,3 @@ def decode_response(
         json.JSONDecodeError,
     ) as exc:
         raise ProviderInvalidResponseError from exc
-
-
-# Descriptive aliases keep the codec boundary easy to discover for the provider.
-metadata_from_payload = parse_metadata
-encode_inference_request = encode_request
-decode_inference_response = decode_response

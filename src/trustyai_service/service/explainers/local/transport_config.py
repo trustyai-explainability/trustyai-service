@@ -179,18 +179,46 @@ def is_url_allowed(url: str, allowed_hosts: Iterable[str]) -> bool:
     return host in entries or f"{host}:{port}" in entries
 
 
+_NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL_USE = ipaddress.IPv6Network("64:ff9b:1::/48")
+
+
+def _embedded_ipv4_addresses(
+    address: ipaddress.IPv6Address,
+) -> tuple[ipaddress.IPv4Address, ...]:
+    """Return IPv4 endpoints embedded in an IPv6 transition address."""
+    embedded: list[ipaddress.IPv4Address] = []
+    if address.ipv4_mapped is not None:
+        embedded.append(address.ipv4_mapped)
+    if address.sixtofour is not None:
+        embedded.append(address.sixtofour)
+    if address.teredo is not None:
+        embedded.extend(address.teredo)
+    if address in _NAT64_WELL_KNOWN:
+        embedded.append(ipaddress.IPv4Address(address.packed[-4:]))
+    return tuple(embedded)
+
+
 def _is_restricted_address(value: str) -> bool:
     """Return whether an address is not globally routable.
 
     An explicit IP literal may still be used when the operator allowlists it.
     DNS names are stricter: every resolved address must be globally routable so
     a rebinding cannot redirect an allowlisted name to a local or metadata
-    service.
+    service. IPv4-embedded transition addresses are checked against the
+    embedded endpoint because CPython reports some NAT64 addresses as global.
     """
     try:
         address = ipaddress.ip_address(value.split("%", 1)[0])
     except ValueError:
         return True
+    if isinstance(address, ipaddress.IPv6Address):
+        if address in _NAT64_LOCAL_USE:
+            return True
+        if any(
+            not embedded.is_global for embedded in _embedded_ipv4_addresses(address)
+        ):
+            return True
     return not address.is_global
 
 
@@ -241,7 +269,7 @@ def _resolve_hostname(
     except ResolverTimeoutError as exc:
         future.cancel()
         raise ProviderDeadlineError from exc
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         message = "Model hostname could not be resolved"
         raise ProviderUnavailableError(message) from exc
 
@@ -318,20 +346,6 @@ def resolve_outbound_addresses(
         )
 
     return (host,)
-
-
-def resolve_outbound_address(
-    url: str,
-    *,
-    timeout_seconds: float | None = None,
-    allow_private_addresses: bool = False,
-) -> str:
-    """Resolve one model-authority address for compatibility with older callers."""
-    return resolve_outbound_addresses(
-        url,
-        timeout_seconds=timeout_seconds,
-        allow_private_addresses=allow_private_addresses,
-    )[0]
 
 
 def _read_transport_config(*, require_allowlist: bool) -> HttpTransportConfig:

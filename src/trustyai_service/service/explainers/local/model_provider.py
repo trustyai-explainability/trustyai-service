@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 
 
 _MAX_BATCH_SIZE = 100_000
-_CREDENTIAL_HEADERS = frozenset(
+_ALWAYS_SENSITIVE_HEADERS = frozenset(
     {
         "authorization",
         "proxy-authorization",
@@ -138,33 +138,46 @@ def _normalize_allowed_hosts(allowed_hosts: object) -> frozenset[str]:
         raise ProviderConfigurationError(msg) from exc
 
 
+def _has_sensitive_headers(
+    headers: dict[str, str], *, headers_are_sensitive: bool
+) -> bool:
+    """Return whether headers must be protected as credentials."""
+    if not headers:
+        return False
+    if headers_are_sensitive:
+        return True
+    return any(
+        _normalize_transport_header_name(name) in _ALWAYS_SENSITIVE_HEADERS
+        for name in headers
+    )
+
+
 def _reject_credentials_with_disabled_verification(
-    headers: object,
+    headers: dict[str, str],
     cert: object,
     verify: object,
+    *,
+    headers_are_sensitive: bool,
 ) -> None:
     """Refuse credential-bearing transports that disable TLS verification."""
     if verify is not False:
         return
-    header_names = headers if isinstance(headers, dict) else {}
-    credential_headers = any(
-        _normalize_transport_header_name(name) in _CREDENTIAL_HEADERS
-        for name in header_names
-    )
-    if credential_headers or cert is not None:
+    if cert is not None or _has_sensitive_headers(
+        headers, headers_are_sensitive=headers_are_sensitive
+    ):
         msg = "TLS verification cannot be disabled when transport credentials are configured"
         raise ProviderConfigurationError(msg)
 
 
 def _reject_credentials_without_allowlist(
-    headers: dict[str, str], allowed_hosts: frozenset[str]
+    headers: dict[str, str],
+    allowed_hosts: frozenset[str],
+    *,
+    headers_are_sensitive: bool,
 ) -> None:
     """Prevent credentials from being sent to an unconstrained authority."""
     if (
-        any(
-            _normalize_transport_header_name(name) in _CREDENTIAL_HEADERS
-            for name in headers
-        )
+        _has_sensitive_headers(headers, headers_are_sensitive=headers_are_sensitive)
         and not allowed_hosts
     ):
         msg = "Credential-bearing transport headers require an outbound host allowlist"
@@ -302,6 +315,7 @@ class HttpTransportConfig:
     allowed_private_hosts: frozenset[str] | None = None
     follow_redirects: bool = False
     trust_env: bool = False
+    headers_are_sensitive: bool = True
 
     def __post_init__(self) -> None:
         """Validate and freeze settings that the request body cannot override."""
@@ -312,6 +326,9 @@ class HttpTransportConfig:
             follow_redirects=self.follow_redirects,
             trust_env=self.trust_env,
         )
+        if not isinstance(self.headers_are_sensitive, bool):
+            msg = "Invalid header sensitivity configuration"
+            raise ProviderConfigurationError(msg)
         normalized_headers = _normalize_transport_headers(self.headers)
         normalized_hosts = _normalize_allowed_hosts(self.allowed_hosts)
         if normalized_hosts:
@@ -330,9 +347,16 @@ class HttpTransportConfig:
                     "Private outbound hosts must also be in the outbound host allowlist"
                 )
                 raise ProviderConfigurationError(msg)
-        _reject_credentials_without_allowlist(normalized_headers, normalized_hosts)
+        _reject_credentials_without_allowlist(
+            normalized_headers,
+            normalized_hosts,
+            headers_are_sensitive=self.headers_are_sensitive,
+        )
         _reject_credentials_with_disabled_verification(
-            normalized_headers, self.cert, self.verify
+            normalized_headers,
+            self.cert,
+            self.verify,
+            headers_are_sensitive=self.headers_are_sensitive,
         )
 
         object.__setattr__(self, "headers", MappingProxyType(normalized_headers))
@@ -345,14 +369,6 @@ class HttpTransportConfig:
 
         return is_url_allowed(url, self.allowed_hosts)
 
-    def is_url_allowed(self, url: str) -> bool:
-        """Alias for URL-authority allowlist matching."""
-        return self.allows_url(url)
-
-    def is_host_allowed(self, url: str) -> bool:
-        """Alias for URL-authority allowlist matching."""
-        return self.allows_url(url)
-
     def allows_private_url(self, url: str) -> bool:
         """Return whether a URL has explicit private-address deployment consent."""
         from .transport_config import is_url_allowed  # noqa: PLC0415
@@ -361,8 +377,12 @@ class HttpTransportConfig:
 
     @property
     def has_sensitive_credentials(self) -> bool:
-        """Return whether this transport carries credentials that require TLS."""
-        return self.cert is not None or any(
-            _normalize_transport_header_name(name) in _CREDENTIAL_HEADERS
-            for name in self.headers
+        """Return whether this transport carries credentials that require TLS.
+
+        Arbitrary headers are treated as sensitive unless the deployment
+        explicitly marks them as non-sensitive.
+        """
+        return self.cert is not None or _has_sensitive_headers(
+            dict(self.headers),
+            headers_are_sensitive=self.headers_are_sensitive,
         )

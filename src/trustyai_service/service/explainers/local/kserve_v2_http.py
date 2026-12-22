@@ -281,7 +281,10 @@ def _encode_path_segment(value: object, label: str) -> str:
         )
     ):
         _invalid_request(f"Invalid {label}")
-    return quote(value, safe="-_.~")
+    try:
+        return quote(value, safe="-_.~")
+    except UnicodeEncodeError:
+        _invalid_request(f"Invalid {label}")
 
 
 def _model_url(base_url: str, spec: KServeModelSpec, *, infer: bool) -> str:
@@ -324,14 +327,15 @@ def _is_httpx2_decoding_error(error: BaseException) -> bool:
 
 def _validate_connect_timeout(value: object) -> float:
     """Validate the provider's default request timeout."""
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(float(value))
-        or float(value) <= 0
-    ):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         _configuration_error("Model timeout must be a positive finite number")
-    return float(value)
+    try:
+        timeout = float(value)
+    except (OverflowError, ValueError):
+        _configuration_error("Model timeout must be a positive finite number")
+    if not math.isfinite(timeout) or timeout <= 0:
+        _configuration_error("Model timeout must be a positive finite number")
+    return timeout
 
 
 def _remaining_timeout(deadline: float) -> float:
@@ -1248,12 +1252,8 @@ def _output_width(shape: tuple[int, ...]) -> int:
 
 
 def _empty_predict(metadata: PredictionMetadata, values: np.ndarray) -> np.ndarray:
-    """Return an empty output matrix for a zero-row input, validating dtype."""
-    if values.dtype.kind not in "biuf":
-        _invalid_request("Model inputs must be a finite numeric matrix")
-    # Nothing to send: fixed or dynamic shapes alike return an empty result
-    # without a model call. Do not "validate" an empty batch through
-    # encode_request; fixed rank-one shapes reject row 0.
+    """Return an empty output matrix for a validated zero-row input."""
+    codec.validate_empty_request(metadata, values)
     return np.empty((0, _output_width(metadata.output_shape)))
 
 
