@@ -363,12 +363,10 @@ async def test_index_path_non_finite_input_matches_scan(
 async def test_permanently_short_metadata_does_not_rebuild_per_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Prefix-short metadata is served from the clamped index, no rebuild loop."""
+    """A skewed index falls back to the scan without a rebuild loop."""
     storage = PVCStorage(data_directory=str(tmp_path), data_file="loader.hdf5")
     inputs = np.arange(3 * len(FEATURES), dtype=np.float64).reshape(3, len(FEATURES))
     await storage.write_data(f"{MODEL}{INPUT_SUFFIX}", inputs, FEATURES)
-    # Metadata is a prefix of the input rows: the index can cover rows 0..1;
-    # row 2 has no metadata and is simply not in the index.
     metadata = [
         ["pred-0", "2026-01-01T00:00:00", 0.0, []],
         ["pred-2", "2026-01-01T00:00:02", 2.0, []],
@@ -388,18 +386,11 @@ async def test_permanently_short_metadata_does_not_rebuild_per_read(
     monkeypatch.setattr(storage, "rebuild_explainer_index", counting_rebuild)
     monkeypatch.setattr(feature_flags, "EXPLAINER_INDEX_MODE", "index")
 
-    async def load_row0() -> tuple[object, object]:
-        result = await load_local_explanation_data(
-            MODEL, "pred-2", BACKGROUND, storage_interface=storage
-        )
-        return result.instance, result.background
+    for _ in range(2):
+        with pytest.raises(LocalDataError, match="misaligned"):
+            await load_local_explanation_data(
+                MODEL, "pred-2", BACKGROUND, storage_interface=storage
+            )
 
-    first_instance, _ = await load_row0()
-    calls_after_first = calls
-    second_instance, _ = await load_row0()
-
-    np.testing.assert_array_equal(first_instance, np.asarray([2.0, 3.0]))
-    np.testing.assert_array_equal(second_instance, np.asarray([2.0, 3.0]))
-    # The first read triggers one rebuild; the second is served without one.
-    assert calls_after_first == 1
-    assert calls == calls_after_first
+    # The first read attempts one rebuild; the futility marker prevents a loop.
+    assert calls == 1
