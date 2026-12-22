@@ -235,3 +235,8 @@ def test_cpu_count_falls_back_when_affinity_is_unavailable(
     monkeypatch.setattr(worker_module.os, "sched_getaffinity", fail, raising=False)
     monkeypatch.setattr(worker_module.os, "cpu_count", lambda: 3)
     assert worker_module._cpu_count() == 3
+
+
+def test_default_queue_depth_is_twice_the_capacity() -> None:
+    """Queue default scales with capacity so a burst waits instead of rejecting."""
+    assert worker_module.QUEUE_DEPTH == worker_module.CAPACITY * 2
