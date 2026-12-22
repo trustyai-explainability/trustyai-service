@@ -20,8 +20,9 @@ from .transport_config import get_transport_config
 
 _MODEL_PROVIDER_MODULE = "trustyai_service.service.explainers.local.kserve_v2_http"
 _MATRIX_RANK = 2
-# Fallback responses are decoded from the response itself. These placeholder
-# fields only size batches and satisfy the immutable metadata contract.
+# Fallback responses are decoded from the response itself. These placeholders
+# satisfy the immutable metadata contract and size batches; LIME must re-check
+# its allocation budget against the real prediction width before computing.
 _FALLBACK_OUTPUT_DATATYPE = "FP64"
 _FALLBACK_OUTPUT_SHAPE = (-1,)
 

@@ -18,7 +18,6 @@ from .model_provider import (
     ProviderUnsupportedModelError,
 )
 
-_NUMERIC_DATATYPES = NUMERIC_TENSOR_DATATYPES
 _MAX_REQUEST_ELEMENTS = 10_000_000
 _MAX_RESPONSE_ELEMENTS = 10_000_000
 _MAX_RESPONSE_BYTES = 64 * 1024 * 1024
@@ -107,7 +106,7 @@ def _validate_metadata_shape(shape: tuple[int, ...], *, max_elements: int) -> No
 
 def _validate_numeric_datatype(datatype: object, *, direction: _Direction) -> None:
     """Require a supported numeric datatype on direct codec calls as well."""
-    if isinstance(datatype, str) and datatype in _NUMERIC_DATATYPES:
+    if isinstance(datatype, str) and datatype in NUMERIC_TENSOR_DATATYPES:
         return
     message = "Only numeric tensors are supported"
     if direction == "request":
@@ -212,9 +211,9 @@ def parse_metadata(  # noqa: PLR0913
     output_datatype = output_tensor.get("datatype")
     if (
         not isinstance(input_datatype, str)
-        or input_datatype not in _NUMERIC_DATATYPES
+        or input_datatype not in NUMERIC_TENSOR_DATATYPES
         or not isinstance(output_datatype, str)
-        or output_datatype not in _NUMERIC_DATATYPES
+        or output_datatype not in NUMERIC_TENSOR_DATATYPES
     ):
         _unsupported_model("Only numeric tensors are supported")
 
