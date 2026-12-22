@@ -423,7 +423,7 @@ def test_supplied_instance_prediction_is_used_without_a_singleton_provider_call(
                 "l1_reg": "bic",
                 "silent": True,
             }
-            return np.zeros((1, 3))
+            return np.full((1, 3), (9.0 - 0.25) / 3)
 
     class FakeShap:
         KernelExplainer = FakeKernelExplainer
@@ -1080,6 +1080,7 @@ def test_incompatible_shap_constructor_api_is_normalized(
         )
 
 
+@pytest.mark.skipif(not shap_core._SHAP_AVAILABLE, reason="SHAP extra is unavailable")
 def test_seeded_shap_result_is_bit_identical_across_calls() -> None:
     """The request seed controls SHAP's coalition sampling, not only the bootstrap."""
     background, instance = _background_and_instance()
@@ -1126,6 +1127,7 @@ def test_validate_inputs_rejects_non_numeric_arrays() -> None:
         )
 
 
+@pytest.mark.skipif(not shap_core._SHAP_AVAILABLE, reason="SHAP extra is unavailable")
 def test_seeded_shap_result_is_bit_identical_under_concurrent_calls() -> None:
     """Concurrent same-seed calls agree with the serial baseline, bit for bit."""
     background, instance = _background_and_instance()
@@ -1149,3 +1151,160 @@ def test_seeded_shap_result_is_bit_identical_under_concurrent_calls() -> None:
 
     for values in results:
         np.testing.assert_array_equal(values, serial.values)
+
+
+@pytest.mark.skipif(not shap_core._SHAP_AVAILABLE, reason="SHAP extra is unavailable")
+def test_unseeded_calls_do_not_perturb_seeded_results() -> None:
+    """Unseeded SHAP calls must not advance a concurrent seeded call's RNG."""
+    background, instance = _background_and_instance()
+    prediction = float(_regression_predict(instance.reshape(1, -1))[0])
+    seeded_kwargs = {
+        "instance_prediction": prediction,
+        "n_samples": 12,
+        "link": "identity",
+        "l1_reg": "bic",
+        "seed": 7,
+    }
+    serial = compute_shap_result(
+        background, instance, _regression_predict, **seeded_kwargs
+    )
+
+    def call(seed: int | None) -> object:
+        kwargs = dict(seeded_kwargs)
+        kwargs["seed"] = seed
+        return compute_shap_result(
+            background, instance, _regression_predict, **kwargs
+        ).values
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [
+            pool.submit(call, 7 if index % 2 == 0 else None) for index in range(16)
+        ]
+        results = [future.result() for future in futures]
+
+    for index, values in enumerate(results):
+        if index % 2 == 0:
+            np.testing.assert_array_equal(values, serial.values)
+
+
+def test_allocation_budget_rejects_wide_low_sample_gram() -> None:
+    """The P x P Gram/solve workspace must be part of the budget."""
+    with pytest.raises(SHAPAllocationError, match="bounded memory allocation budget"):
+        shap_core._validate_allocation_budget(2, 27_000, 300)
+
+
+def test_allocation_budget_rejects_large_background_small_samples() -> None:
+    """The k-means path needs roughly four background-sized buffers."""
+    with pytest.raises(SHAPAllocationError, match="bounded memory allocation budget"):
+        shap_core._validate_allocation_budget(100_000, 200, 1)
+
+
+def test_auto_regularizer_rejects_infeasible_feature_width() -> None:
+    """auto/aic/bic cannot fit LassoLarsIC when features exceed 2*n_samples."""
+    background = np.zeros((100, 700))
+    instance = np.zeros(700)
+    with pytest.raises(shap_core.SHAPRequestError, match="feature_count/2"):
+        compute_shap_result(
+            background,
+            instance,
+            lambda values: np.zeros(len(values)),
+            instance_prediction=0.0,
+            n_samples=300,
+            link="identity",
+            l1_reg="auto",
+        )
+
+
+def test_positive_numeric_regularizer_requires_additivity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A regularizer that selects no features must not return a 200 result."""
+    background, instance = _background_and_instance()
+
+    class FakeLink:
+        def f(self, values: object) -> np.ndarray:
+            return np.asarray(values, dtype=float)
+
+    class FakeKernelExplainer:
+        def __init__(self, model: object, data: object, *, link: str) -> None:
+            del model, data, link
+            self.expected_value = 2.59375
+            self.link = FakeLink()
+
+        def shap_values(self, values: np.ndarray, **kwargs: object) -> np.ndarray:
+            del values, kwargs
+            return np.zeros((1, 3))
+
+    class FakeShap:
+        KernelExplainer = FakeKernelExplainer
+
+        @staticmethod
+        def kmeans(values: np.ndarray, count: int) -> np.ndarray:
+            return values[:count]
+
+    def load_fake_shap() -> FakeShap:
+        return FakeShap()
+
+    monkeypatch.setattr(shap_core, "_load_shap_module", load_fake_shap)
+    with pytest.raises(shap_core.SHAPRequestError, match="non-additive"):
+        compute_shap_result(
+            background,
+            instance,
+            _regression_predict,
+            instance_prediction=2.625,
+            n_samples=10,
+            link="identity",
+            l1_reg=0.1,
+        )
+
+
+def test_duplicate_background_retries_kmeans_with_distinct_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Empty k-means clusters from duplicates must retry with fewer centroids."""
+    background = np.ones((4, 3))
+    instance = np.asarray([1.0, 1.0, 1.0])
+    calls: list[int] = []
+
+    class FakeLink:
+        def f(self, values: object) -> np.ndarray:
+            return np.asarray(values, dtype=float)
+
+    class FakeKernelExplainer:
+        def __init__(self, model: object, data: object, *, link: str) -> None:
+            del model, data, link
+            self.expected_value = 0.0
+            self.link = FakeLink()
+
+        def shap_values(self, values: np.ndarray, **kwargs: object) -> np.ndarray:
+            del values, kwargs
+            return np.zeros((1, 3))
+
+    def fake_kmeans(values: np.ndarray, count: int) -> np.ndarray:
+        calls.append(count)
+        distinct = np.unique(values, axis=0).shape[0]
+        if count > distinct:
+            msg = "empty cluster"
+            raise ValueError(msg)
+        return values[:count]
+
+    class FakeShap:
+        KernelExplainer = FakeKernelExplainer
+        kmeans = staticmethod(fake_kmeans)
+
+    def load_fake_shap() -> FakeShap:
+        return FakeShap()
+
+    monkeypatch.setattr(shap_core, "_load_shap_module", load_fake_shap)
+    result = compute_shap_result(
+        background,
+        instance,
+        _regression_predict,
+        instance_prediction=0.0,
+        n_samples=10,
+        link="identity",
+        l1_reg="num_features(2)",
+    )
+
+    assert calls == [2, 1]
+    assert result.base_value == 0.0

@@ -17,7 +17,8 @@ logger = logging.getLogger(__name__)
 _DEFAULT_BOOTSTRAP_SAMPLES = 10
 _CENTROID_CAP_FACTOR = 0.5
 _SHAP_WORKING_MATRIX_COUNT = 7
-_BACKGROUND_COPY_COUNT = 3
+_BACKGROUND_COPY_COUNT = 4
+_GRAM_WORKSPACE_COUNT = 2
 _SHAP_ALLOCATION_BUDGET_BYTES = 512 * 1024 * 1024
 _FLOAT_BYTES = np.dtype(np.float64).itemsize
 _MATRIX_RANK = 2
@@ -43,20 +44,18 @@ _SHAP_SEED_LOCK = threading.Lock()
 
 @contextmanager
 def _seeded_global_rng(seed: int | None) -> Iterator[None]:
-    """Seed NumPy's legacy global RNG for the duration of one SHAP call.
+    """Serialize KernelSHAP's use of NumPy's process-global legacy RNG.
 
-    KernelSHAP samples coalitions through ``np.random.{choice,permutation}``;
-    nothing in shap consumes ``SeedSequence``. Save and restore the global
-    state under a module-level lock so concurrent same-seed runs do not
-    interleave random draws across threads. The lock is held only for the
-    seeded region (seed -> shap -> restore); callers outside the region are
-    unaffected.
+    KernelSHAP samples coalitions through ``np.random.{choice,permutation}``.
+    The legacy RNG is process-global, so unseeded calls also have to hold the
+    lock: otherwise they advance the state underneath a concurrent seeded
+    call. Seeded calls save, seed, and restore the state; unseeded calls only
+    serialize access.
     """
-    if seed is None:
-        yield
-        return
     with _SHAP_SEED_LOCK:
-        # shap's coalition sampling reads NumPy's legacy global RNG only
+        if seed is None:
+            yield
+            return
         state = np.random.get_state()  # noqa: NPY002
         np.random.seed(int(seed))  # noqa: NPY002
         try:
@@ -86,6 +85,10 @@ class SHAPUnavailableError(ImportError):
 
 class SHAPAllocationError(ValueError):
     """The requested SHAP matrices exceed the allocation budget."""
+
+
+class SHAPRequestError(ValueError):
+    """The requested SHAP computation is infeasible for the stored data."""
 
 
 def _load_shap_module() -> object:
@@ -282,12 +285,12 @@ def _validate_allocation_budget(
 ) -> int:
     """Reject SHAP matrices whose conservative peak exceeds the memory budget.
 
-    KernelSHAP can materialize a synthetic matrix proportional to the centroid
-    count, requested sample count, and feature width. Include the source
-    background, centroid summary, and one resampled background copy because
-    confidence intervals execute the same point computation repeatedly. The
-    bootstrap iterations are sequential, so their count does not multiply the
-    peak allocation.
+    The estimate covers the synthetic coalition matrix, KernelSHAP's working
+    matrices, the k-means summary, the source background and its imputer copies,
+    and the worst-case ``X.T @ WX`` Gram/solve workspace. The Gram term is
+    quadratic in feature width because ``l1_reg=0`` and ``num_features(P)`` skip
+    feature selection. Bootstrap iterations are sequential, so their count does
+    not multiply the peak.
     """
     n_centroids = _compute_n_centroids(background_rows, n_samples)
     background_bytes = background_rows * feature_count * _FLOAT_BYTES
@@ -302,12 +305,17 @@ def _validate_allocation_budget(
     shap_working_bytes = (
         _SHAP_WORKING_MATRIX_COUNT * n_samples * feature_count * _FLOAT_BYTES
     )
-    # shap.kmeans imputes a full copy of the background before clustering.
+    # shap.kmeans imputes a full copy of the background before clustering;
+    # measured peak is about four background-sized buffers including source.
+    background_peak_bytes = _BACKGROUND_COPY_COUNT * background_bytes
+    # X.T @ WX is P x P when feature selection is skipped, with solve workspace.
+    gram_bytes = _GRAM_WORKSPACE_COUNT * feature_count * feature_count * _FLOAT_BYTES
     peak_bytes = (
         synthetic_bytes
         + shap_working_bytes
         + centroid_bytes
-        + _BACKGROUND_COPY_COUNT * background_bytes
+        + background_peak_bytes
+        + gram_bytes
     )
     if peak_bytes > _SHAP_ALLOCATION_BUDGET_BYTES:
         msg = "SHAP request exceeds the bounded memory allocation budget"
@@ -366,6 +374,52 @@ def _linked_prediction(explainer: _KernelExplainerProtocol, prediction: float) -
     return float(values[0])
 
 
+def _validate_regularizer_feasibility(
+    regularizer: str | float, feature_count: int, sample_count: int
+) -> None:
+    """Reject auto/aic/bic shapes that KernelSHAP cannot fit."""
+    if regularizer in _SUPPORTED_L1_REGULARIZERS and feature_count > 2 * sample_count:
+        msg = (
+            "SHAP auto/aic/bic regularizer needs n_samples >= feature_count/2; "
+            "use num_features(n) or a numeric regularizer"
+        )
+        raise SHAPRequestError(msg)
+
+
+def _summarize_background(
+    kmeans: Callable[..., np.ndarray],
+    background: np.ndarray,
+    n_centroids: int,
+) -> np.ndarray:
+    """Summarize background, retrying with fewer clusters when duplicates empty one."""
+    try:
+        return kmeans(background, n_centroids)
+    except ValueError as exc:
+        distinct = int(np.unique(background, axis=0).shape[0])
+        reduced = max(1, min(n_centroids, distinct))
+        if reduced >= n_centroids:
+            msg = "SHAP background could not be summarized"
+            raise SHAPRequestError(msg) from exc
+        try:
+            return kmeans(background, reduced)
+        except ValueError as retry_exc:
+            msg = "SHAP background could not be summarized"
+            raise SHAPRequestError(msg) from retry_exc
+
+
+def _validate_additivity(
+    values: np.ndarray, base_value: float, linked_prediction: float
+) -> None:
+    """Reject a regularizer that selected no usable features."""
+    reconstructed = base_value + float(values.sum())
+    if not np.isclose(reconstructed, linked_prediction, rtol=1e-5, atol=1e-6):
+        msg = (
+            "SHAP regularizer produced non-additive attributions; "
+            "use auto, aic, bic, or num_features(n)"
+        )
+        raise SHAPRequestError(msg)
+
+
 def _compute_shap_result(  # noqa: PLR0913
     background: np.ndarray,
     instance: np.ndarray,
@@ -383,6 +437,7 @@ def _compute_shap_result(  # noqa: PLR0913
     selected_link = _validate_link(link)
     regularizer = _validate_l1_reg(l1_reg)
     prediction = _scalar_prediction(instance_prediction)
+    _validate_regularizer_feasibility(regularizer, instance_array.size, sample_count)
 
     n_centroids = _validate_allocation_budget(
         len(background_array),
@@ -398,7 +453,7 @@ def _compute_shap_result(  # noqa: PLR0913
     if not callable(kmeans) or not callable(kernel_explainer):
         raise SHAPUnavailableError
     try:
-        summary = kmeans(background_array, n_centroids)
+        summary = _summarize_background(kmeans, background_array, n_centroids)
         explainer = cast(
             "_KernelExplainerProtocol",
             kernel_explainer(predict_fn, summary, link=selected_link),
@@ -432,6 +487,7 @@ def _compute_shap_result(  # noqa: PLR0913
         raise SHAPUnavailableError from exc
     base_value = _normalize_base_value(expected_value)
     linked_prediction = _linked_prediction(explainer, prediction)
+    _validate_additivity(values, base_value, linked_prediction)
     return ShapExplanationResult(
         values=values.astype(float, copy=False),
         base_value=base_value,

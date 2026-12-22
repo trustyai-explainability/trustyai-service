@@ -389,7 +389,7 @@ def test_shap_allocation_guard_maps_to_invalid_request(
     assert response.json()["detail"] == {
         "code": "invalid_request",
         "message": (
-            "SHAP request exceeds the memory budget; reduce n_samples or n_training_rows"
+            "SHAP request exceeds the memory budget; reduce n_samples, n_training_rows, or feature width"
         ),
     }
 
