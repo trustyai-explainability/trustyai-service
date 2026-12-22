@@ -13,7 +13,7 @@ from trustyai_service.service.constants import (
     SYNTHETIC_TAG,
 )
 from trustyai_service.service.data.storage import pvc_index
-from trustyai_service.service.data.storage.pvc import PVCStorage
+from trustyai_service.service.data.storage.pvc import H5PYContext, PVCStorage
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -159,10 +159,12 @@ async def test_index_failure_does_not_fail_ingest(
     )
     monkeypatch.setattr(pvc_index, "record", original)
 
-    # The batch committed; the index was invalidated, so a read falls back
-    # to the scan path instead of serving stale rows.
+    # The batch committed; the index was invalidated, so the next read
+    # rebuilds it once and serves the committed rows.
     assert await storage.dataset_rows(f"{MODEL}{INPUT_SUFFIX}") == 2
-    assert await storage.explanation_rows(MODEL, "fail-1", 5) is None
+    explanation = await storage.explanation_rows(MODEL, "fail-1", 5)
+    assert explanation is not None
+    np.testing.assert_array_equal(explanation[0][0], rows[1])
 
 
 @pytest.mark.asyncio
@@ -191,8 +193,11 @@ async def test_partial_index_append_is_invalidated(
     )
     monkeypatch.setattr(pvc_index, "record", original)
 
-    # The append failed, so the index must self-invalidate; the caller scans.
-    assert await storage.explanation_rows(MODEL, "partial-1", 5) is None
+    # The append failed, so the index self-invalidates; the next read
+    # rebuilds it and serves the committed rows.
+    explanation = await storage.explanation_rows(MODEL, "partial-1", 5)
+    assert explanation is not None
+    np.testing.assert_array_equal(explanation[0][0], rows[1])
 
 
 @pytest.mark.asyncio
@@ -254,3 +259,227 @@ async def test_first_batch_is_indexed_by_ingest_not_lazily(
     instance, _background, names = explanation
     assert names == FEATURES
     np.testing.assert_array_equal(instance[0], rows[3])
+
+
+@pytest.mark.asyncio
+async def test_delete_input_removes_index_and_recreated_ids_do_not_alias(
+    tmp_path: Path,
+) -> None:
+    """A same-count recreation must not serve IDs from the deleted dataset."""
+    storage = _storage(tmp_path)
+    rows = np.arange(4 * len(FEATURES), dtype=np.float64).reshape(4, len(FEATURES))
+    old_metadata = np.array(
+        [[f"old-{position}", "t", float(position), []] for position in range(4)],
+        dtype=object,
+    )
+    await storage.write_data_batch(
+        [
+            (f"{MODEL}{INPUT_SUFFIX}", rows, FEATURES),
+            (f"{MODEL}{METADATA_SUFFIX}", old_metadata, METADATA_COLUMNS),
+        ]
+    )
+    assert await storage.explanation_rows(MODEL, "old-0", 5) is not None
+
+    await storage.delete_dataset(f"{MODEL}{INPUT_SUFFIX}")
+    await storage.delete_dataset(f"{MODEL}{METADATA_SUFFIX}")
+    new_metadata = np.array(
+        [[f"new-{position}", "t", float(position), []] for position in range(4)],
+        dtype=object,
+    )
+    await storage.write_data_batch(
+        [
+            (f"{MODEL}{INPUT_SUFFIX}", rows + 100, FEATURES),
+            (f"{MODEL}{METADATA_SUFFIX}", new_metadata, METADATA_COLUMNS),
+        ]
+    )
+
+    assert await storage.explanation_rows(MODEL, "old-0", 5) is None
+    explanation = await storage.explanation_rows(MODEL, "new-0", 5)
+    assert explanation is not None
+    np.testing.assert_array_equal(explanation[0][0], rows[0] + 100)
+
+
+@pytest.mark.asyncio
+async def test_metadata_rewrite_invalidates_organic_rows(tmp_path: Path) -> None:
+    """A tag rewrite must change the indexed background, not just the scan."""
+    storage = _storage(tmp_path)
+    rows = np.arange(4 * len(FEATURES), dtype=np.float64).reshape(4, len(FEATURES))
+    metadata = np.array(
+        [[f"id-{position}", "t", float(position), []] for position in range(4)],
+        dtype=object,
+    )
+    await storage.write_data_batch(
+        [
+            (f"{MODEL}{INPUT_SUFFIX}", rows, FEATURES),
+            (f"{MODEL}{METADATA_SUFFIX}", metadata, METADATA_COLUMNS),
+        ]
+    )
+    before = await storage.explanation_rows(MODEL, "id-2", 5)
+    assert before is not None
+    np.testing.assert_array_equal(before[1], rows[[0, 1, 3]])
+
+    await storage.delete_dataset(f"{MODEL}{METADATA_SUFFIX}")
+    rewritten = np.array(
+        [
+            [
+                f"id-{position}",
+                "t",
+                float(position),
+                [SYNTHETIC_TAG] if position == 3 else [],
+            ]
+            for position in range(4)
+        ],
+        dtype=object,
+    )
+    await storage.write_data(f"{MODEL}{METADATA_SUFFIX}", rewritten, METADATA_COLUMNS)
+
+    after = await storage.explanation_rows(MODEL, "id-2", 5)
+    assert after is not None
+    np.testing.assert_array_equal(after[1], rows[[0, 1]])
+
+
+@pytest.mark.asyncio
+async def test_committed_row_count_ignores_uncommitted_id_tail(
+    tmp_path: Path,
+) -> None:
+    """IDs written after the committed-row attribute are not addressable."""
+    storage = _storage(tmp_path)
+    rows = np.arange(4 * len(FEATURES), dtype=np.float64).reshape(4, len(FEATURES))
+    metadata = np.array(
+        [[f"id-{position}", "t", float(position), []] for position in range(4)],
+        dtype=object,
+    )
+    await storage.write_data_batch(
+        [
+            (f"{MODEL}{INPUT_SUFFIX}", rows, FEATURES),
+            (f"{MODEL}{METADATA_SUFFIX}", metadata, METADATA_COLUMNS),
+        ]
+    )
+    assert await storage.explanation_rows(MODEL, "id-0", 5) is not None
+
+    with H5PYContext(storage, f"{MODEL}{INPUT_SUFFIX}", "a") as db:
+        group = db[pvc_index.INDEX_GROUP]
+        group["ids"].resize(5, axis=0)  # type: ignore[index]
+        group["ids"][4] = b"ghost"  # type: ignore[index]
+        group["rows"].resize(5, axis=0)  # type: ignore[index]
+        group["rows"][4] = 4  # type: ignore[index]
+        group["organic"].resize(4, axis=0)  # type: ignore[index]
+        group["organic"][3] = 4  # type: ignore[index]
+        group.attrs[pvc_index.DIRTY_ATTR] = True
+        assert pvc_index.read_stats(db).indexed_rows == 4
+
+    assert await storage.explanation_rows(MODEL, "ghost", 5) is None
+    assert await storage.explanation_rows(MODEL, "id-0", 5) is not None
+
+
+@pytest.mark.asyncio
+async def test_invalid_metadata_id_makes_index_unusable(tmp_path: Path) -> None:
+    """Index construction must apply the scan's metadata validation."""
+    storage = _storage(tmp_path)
+    rows = np.arange(3 * len(FEATURES), dtype=np.float64).reshape(3, len(FEATURES))
+    metadata = np.array(
+        [[None, "t", 0.0, []], ["ok", "t", 1.0, []], ["ok2", "t", 2.0, []]],
+        dtype=object,
+    )
+    await storage.write_data_batch(
+        [
+            (f"{MODEL}{INPUT_SUFFIX}", rows, FEATURES),
+            (f"{MODEL}{METADATA_SUFFIX}", metadata, METADATA_COLUMNS),
+        ]
+    )
+
+    with pytest.raises(OSError, match="index"):
+        await storage.explanation_rows(MODEL, "ok", 5)
+
+
+@pytest.mark.asyncio
+async def test_metadata_skew_makes_index_unusable(tmp_path: Path) -> None:
+    """Index reads must not serve clamped metadata the scan would reject."""
+    storage = _storage(tmp_path)
+    rows = np.arange(5 * len(FEATURES), dtype=np.float64).reshape(5, len(FEATURES))
+    metadata = np.array(
+        [[f"id-{position}", "t", float(position), []] for position in range(3)],
+        dtype=object,
+    )
+    await storage.write_data(f"{MODEL}{INPUT_SUFFIX}", rows, FEATURES)
+    await storage.write_data(f"{MODEL}{METADATA_SUFFIX}", metadata, METADATA_COLUMNS)
+
+    with pytest.raises(OSError, match="index"):
+        await storage.explanation_rows(MODEL, "id-0", 5)
+
+
+@pytest.mark.asyncio
+async def test_rebuild_is_attempted_once_per_data_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed rebuild must not repeat on every read of the same data."""
+    storage = _storage(tmp_path)
+    rows = np.arange(3 * len(FEATURES), dtype=np.float64).reshape(3, len(FEATURES))
+    metadata = np.array(
+        [[f"id-{position}", "t", float(position), []] for position in range(3)],
+        dtype=object,
+    )
+    await storage.write_data(f"{MODEL}{INPUT_SUFFIX}", rows, FEATURES)
+    await storage.write_data(f"{MODEL}{METADATA_SUFFIX}", metadata, METADATA_COLUMNS)
+
+    calls = 0
+    original = storage.rebuild_explainer_index
+
+    async def counting_rebuild(model_id: str) -> pvc_index.IndexStats:
+        nonlocal calls
+        calls += 1
+        return await original(model_id)
+
+    monkeypatch.setattr(storage, "rebuild_explainer_index", counting_rebuild)
+    first = await storage.explanation_rows(MODEL, "id-0", 5)
+    assert first is not None
+    assert calls == 1
+    second = await storage.explanation_rows(MODEL, "id-1", 5)
+    assert second is not None
+    assert calls == 1
+
+    # Invalid metadata fails once, then is remembered until a metadata write.
+    await storage.delete_dataset(f"{MODEL}{METADATA_SUFFIX}")
+    bad = np.array(
+        [[None, "t", 0.0, []], ["id-1", "t", 1.0, []], ["id-2", "t", 2.0, []]],
+        dtype=object,
+    )
+    await storage.write_data(f"{MODEL}{METADATA_SUFFIX}", bad, METADATA_COLUMNS)
+    with pytest.raises(OSError, match="index"):
+        await storage.explanation_rows(MODEL, "id-1", 5)
+    assert calls == 2
+    with pytest.raises(OSError, match="index"):
+        await storage.explanation_rows(MODEL, "id-1", 5)
+    assert calls == 2
+
+    await storage.delete_dataset(f"{MODEL}{METADATA_SUFFIX}")
+    await storage.write_data(f"{MODEL}{METADATA_SUFFIX}", metadata, METADATA_COLUMNS)
+    recovered = await storage.explanation_rows(MODEL, "id-1", 5)
+    assert recovered is not None
+    assert calls == 3
+
+
+@pytest.mark.asyncio
+async def test_missing_sorted_view_is_rebuilt_before_lookup(tmp_path: Path) -> None:
+    """A missing sorted_rows dataset must not make the index unusable."""
+    storage = _storage(tmp_path)
+    rows = np.arange(4 * len(FEATURES), dtype=np.float64).reshape(4, len(FEATURES))
+    metadata = np.array(
+        [[f"id-{position}", "t", float(position), []] for position in range(4)],
+        dtype=object,
+    )
+    await storage.write_data_batch(
+        [
+            (f"{MODEL}{INPUT_SUFFIX}", rows, FEATURES),
+            (f"{MODEL}{METADATA_SUFFIX}", metadata, METADATA_COLUMNS),
+        ]
+    )
+    assert await storage.explanation_rows(MODEL, "id-0", 5) is not None
+
+    with H5PYContext(storage, f"{MODEL}{INPUT_SUFFIX}", "a") as db:
+        del db[f"{pvc_index.INDEX_GROUP}/sorted_rows"]
+        db[pvc_index.INDEX_GROUP].attrs[pvc_index.DIRTY_ATTR] = False
+
+    explanation = await storage.explanation_rows(MODEL, "id-0", 5)
+    assert explanation is not None
+    np.testing.assert_array_equal(explanation[0][0], rows[0])

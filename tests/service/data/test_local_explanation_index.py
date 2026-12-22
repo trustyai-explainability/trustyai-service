@@ -205,7 +205,6 @@ def test_index_path_without_organic_background_matches_scan(
 
 
 @pytest.mark.asyncio
-@pytest.mark.asyncio
 async def test_index_path_serves_serialized_rows_via_scan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -405,3 +404,49 @@ def test_fallback_metric_series_exist_at_import() -> None:
         )
         is not None
     )
+
+
+def test_index_hit_records_zero_rows_scanned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A served index read must observe rows_scanned=0."""
+    storage, prediction_id = asyncio.run(_seeded_storage(tmp_path))
+    monkeypatch.setattr(feature_flags, "EXPLAINER_INDEX_MODE", "index")
+    observations: list[int] = []
+    monkeypatch.setattr(loader_module.metrics, "record_scan", observations.append)
+
+    _load(storage, prediction_id)
+
+    assert observations == [0]
+
+
+def test_unusable_index_fallback_is_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real PVC unusable-index fallback must increment the counter."""
+    storage = PVCStorage(data_directory=str(tmp_path), data_file="loader.hdf5")
+    inputs = np.arange(3 * len(FEATURES), dtype=np.float64).reshape(3, len(FEATURES))
+    metadata = np.array(
+        [[None, "t", 0.0, []], ["pred-1", "t", 1.0, []], ["pred-2", "t", 2.0, []]],
+        dtype=object,
+    )
+    asyncio.run(
+        storage.write_data_batch(
+            [
+                (f"{MODEL}{INPUT_SUFFIX}", inputs, FEATURES),
+                (f"{MODEL}{METADATA_SUFFIX}", metadata, METADATA_COLUMNS),
+            ]
+        )
+    )
+    monkeypatch.setattr(feature_flags, "EXPLAINER_INDEX_MODE", "index")
+    reasons: list[str] = []
+    monkeypatch.setattr(
+        loader_module.metrics,
+        "record_index_fallback",
+        reasons.append,
+    )
+
+    with pytest.raises(LocalDataError):
+        _load(storage, "pred-1")
+
+    assert reasons == ["unusable"]

@@ -6,6 +6,7 @@ import h5py
 import numpy as np
 import pytest
 
+from trustyai_service.service.data.storage import pvc_index
 from trustyai_service.service.data.storage.maria.pvc_migration import PVCToDBMigrator
 
 
@@ -46,6 +47,24 @@ class TestHDF5StructureValidation:
             dataset = h5f.create_dataset("test_dataset", data=data)
             dataset.attrs["column_names"] = ["col1", "col2", "col3"]
             dataset.attrs["is_bytes"] = False
+
+        migrator = PVCToDBMigrator(mock_maria_storage)
+        is_valid, error_msg = migrator._validate_hdf5_structure(file_path)
+
+        assert is_valid is True
+        assert error_msg == ""
+
+    def test_validate_ignores_explainer_index_group(self, mock_maria_storage, tmp_path):
+        """The derived index is not a dataset and must not fail migration."""
+        file_path = tmp_path / "indexed_trustyai.hdf5"
+        with h5py.File(file_path, "w") as h5f:
+            data = np.array([[1, 2, 3], [4, 5, 6]])
+            dataset = h5f.create_dataset("test_dataset", data=data)
+            dataset.attrs["column_names"] = ["col1", "col2", "col3"]
+            dataset.attrs["is_bytes"] = False
+            group = h5f.create_group(pvc_index.INDEX_GROUP)
+            group.create_dataset("ids", data=np.array([b"a", b"b"]))
+            group.attrs[pvc_index.COMMITTED_ATTR] = 2
 
         migrator = PVCToDBMigrator(mock_maria_storage)
         is_valid, error_msg = migrator._validate_hdf5_structure(file_path)

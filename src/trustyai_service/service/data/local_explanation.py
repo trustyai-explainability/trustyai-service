@@ -15,7 +15,11 @@ from trustyai_service.service.constants import (
     METADATA_ID_COL,
     METADATA_SUFFIX,
     METADATA_TAGS_COL,
-    METADATA_TIMESTAMP_COL,
+)
+from trustyai_service.service.data.metadata.row_validation import (
+    MetadataRowError,
+    decode_metadata_id,
+    validate_metadata_row,
 )
 from trustyai_service.service.data.storage import get_global_storage_interface
 from trustyai_service.service.data.synthetic_tags import is_synthetic_tag
@@ -72,39 +76,20 @@ def _decode_id_value(value: object) -> str:
     return str(value)
 
 
-def _decode_text(value: object) -> str:
-    """Decode stored byte text while preserving ordinary string values."""
-    return _decode_id_value(value)
-
-
 def _decode_metadata_id(value: object) -> str:
-    """Decode and validate one stored metadata prediction ID."""
-    if isinstance(value, np.ndarray) and value.ndim == 0:
-        value = value.item()
-    if value is None:
-        msg = "Stored metadata contains an invalid prediction ID"
-        raise LocalDataError(msg)
-    if isinstance(value, (float, np.floating)) and not np.isfinite(value):
-        msg = "Stored metadata contains an invalid prediction ID"
-        raise LocalDataError(msg)
-
-    decoded = _decode_id_value(value)
-    if not decoded.strip():
-        msg = "Stored metadata contains an invalid prediction ID"
-        raise LocalDataError(msg)
-    return decoded
+    """Decode one stored metadata prediction ID with the shared contract."""
+    try:
+        return decode_metadata_id(value)
+    except MetadataRowError as exc:
+        raise LocalDataError(str(exc)) from exc
 
 
 def _validate_metadata_row(row: np.ndarray) -> None:
     """Require the shared metadata columns before interpreting a row."""
-    if row.shape[0] <= METADATA_TIMESTAMP_COL:
-        msg = "Stored metadata is missing required columns"
-        raise LocalDataError(msg)
-
-
-def _is_synthetic(value: object) -> bool:
-    """Return whether a metadata tag cell carries a synthetic-row tag."""
-    return is_synthetic_tag(value)
+    try:
+        validate_metadata_row(row)
+    except MetadataRowError as exc:
+        raise LocalDataError(str(exc)) from exc
 
 
 def _normalize_matrix(
@@ -192,9 +177,8 @@ async def _metadata_target_index(
 ) -> int:
     """Scan bounded metadata chunks and reject missing or duplicate IDs."""
     matches: list[int] = []
-    scan_rows = metadata_rows
-    for offset in range(0, scan_rows, _CHUNK_SIZE):
-        requested_rows = min(_CHUNK_SIZE, scan_rows - offset)
+    for offset in range(0, metadata_rows, _CHUNK_SIZE):
+        requested_rows = min(_CHUNK_SIZE, metadata_rows - offset)
         raw_metadata = await storage.read_data(
             dataset_name,
             start_row=offset,
@@ -208,9 +192,6 @@ async def _metadata_target_index(
         )
         for row_offset, row in enumerate(metadata):
             _validate_metadata_row(row)
-            if row.shape[0] <= METADATA_ID_COL:
-                msg = "Stored metadata is missing prediction IDs"
-                raise LocalDataError(msg)
             if _decode_metadata_id(row[METADATA_ID_COL]) == prediction_id:
                 matches.append(offset + row_offset)
 
@@ -259,7 +240,7 @@ async def _read_background_chunk(
         _validate_metadata_row(row)
         absolute_index = offset + row_offset
         tags = row[METADATA_TAGS_COL] if row.shape[0] > METADATA_TAGS_COL else []
-        if absolute_index == spec.target_index or _is_synthetic(tags):
+        if absolute_index == spec.target_index or is_synthetic_tag(tags):
             continue
         selected_indices.append(row_offset)
         if len(selected_indices) >= remaining:
@@ -413,6 +394,7 @@ async def load_local_explanation_data(
                 metrics.record_index_fallback("unusable")
                 indexed = None
             if indexed is not None:
+                metrics.record_scan(0)
                 return indexed
 
         return await _load_by_scanning(
@@ -445,12 +427,10 @@ async def _load_from_index(
         metrics.record_index_fallback("unsupported")
         return None
     if rows is None:
-        # A lagging index can miss an ID that the scan path still resolves. Let
-        # the caller scan rather than turning an index miss into a 404.
-        # Deliberately uncounted: this covers both a genuinely missing prediction
-        # id and an index that silently cannot answer; flat fallback_total means
-        # "the learnable causes", and rows_scanned remains the signal for this
-        # class.
+        # A genuine ID miss or a semantic fallthrough (serialized rows, no
+        # organic background, ambiguous aliases). Let the caller scan rather
+        # than turning an index miss into a 404. Stale/corrupt indexes raise
+        # OSError instead, so they are counted as unusable fallbacks.
         return None
     instance, background, feature_names = rows
     feature_names = [str(name) for name in feature_names]
