@@ -13,7 +13,7 @@ from trustyai_service.service.constants import (
     SYNTHETIC_TAG,
 )
 from trustyai_service.service.data.storage import pvc_index
-from trustyai_service.service.data.storage.pvc import H5PYContext, PVCStorage
+from trustyai_service.service.data.storage.pvc import PVCStorage
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -55,81 +55,17 @@ async def _write_model(
 
 
 @pytest.mark.asyncio
-async def test_lookup_resolves_every_written_row(tmp_path: Path) -> None:
-    """Every stored prediction id resolves to its own row."""
+async def test_batch_write_maintains_index_without_rebuild(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ingest indexes the batch eagerly; reads resolve from the index alone."""
+
+    async def fail_rebuild(_model_id: str) -> None:
+        msg = "rebuild_explainer_index must not be called"
+        raise AssertionError(msg)
+
     storage = _storage(tmp_path)
-    ids = await _write_model(storage)
-    await storage.rebuild_explainer_index(MODEL)
-
-    for expected_row, prediction_id in enumerate(ids):
-        assert await storage.lookup_row(MODEL, prediction_id) == expected_row
-    assert await storage.lookup_row(MODEL, "missing-id") is None
-
-
-@pytest.mark.asyncio
-async def test_read_rows_preserves_requested_order(tmp_path: Path) -> None:
-    """Gathered rows come back in the order asked for, not row order."""
-    storage = _storage(tmp_path)
-    await _write_model(storage)
-    await storage.rebuild_explainer_index(MODEL)
-
-    rows = await storage.read_rows(f"{MODEL}{INPUT_SUFFIX}", [3, 0, 2])
-    assert rows.shape == (3, len(FEATURES))
-    assert rows[0][0] == 6.0
-    assert rows[1][0] == 0.0
-    assert rows[2][0] == 4.0
-
-
-@pytest.mark.asyncio
-async def test_organic_tail_excludes_synthetic_and_target(tmp_path: Path) -> None:
-    """Background selection returns organic rows only, newest window, ascending."""
-    storage = _storage(tmp_path)
-    await _write_model(storage, organic=3, synthetic=1)
-    await storage.rebuild_explainer_index(MODEL)
-
-    # Row 3 is synthetic, so it must never appear in the background.
-    tail = await storage.organic_tail(MODEL, exclude_row=2, count=5)
-    assert tail == [0, 1]
-
-
-@pytest.mark.asyncio
-async def test_index_is_rebuilt_when_it_disagrees_with_data(tmp_path: Path) -> None:
-    """A missing or lagging index self-heals instead of returning a wrong row."""
-    storage = _storage(tmp_path)
-    ids = await _write_model(storage)
-
-    # No rebuild: first lookup must trigger one.
-    assert await storage.lookup_row(MODEL, ids[2]) == 2
-
-    # Append rows without touching the index, simulating a crash mid-ingest.
-    await storage.write_data(
-        f"{MODEL}{INPUT_SUFFIX}", np.zeros((1, len(FEATURES))), FEATURES
-    )
-    await storage.write_data(
-        f"{MODEL}{METADATA_SUFFIX}",
-        [["late-id", "2026-01-01T00:01:00", False, ""]],
-        METADATA_COLUMNS,
-    )
-    assert await storage.lookup_row(MODEL, "late-id") == 4
-
-
-@pytest.mark.asyncio
-async def test_data_version_changes_after_rebuild(tmp_path: Path) -> None:
-    """The version is observable so a read path can key a cache on it."""
-    storage = _storage(tmp_path)
-    await _write_model(storage)
-    first = await storage.data_version(MODEL)
-    await storage.rebuild_explainer_index(MODEL)
-    second = await storage.data_version(MODEL)
-    assert second > first
-    await storage.rebuild_explainer_index(MODEL)
-    assert await storage.data_version(MODEL) > second
-
-
-@pytest.mark.asyncio
-async def test_batch_write_maintains_index_without_rebuild(tmp_path: Path) -> None:
-    """Writing through write_data_batch indexes the batch, no backfill needed."""
-    storage = _storage(tmp_path)
+    monkeypatch.setattr(storage, "rebuild_explainer_index", fail_rebuild)
     rows = np.arange(4 * len(FEATURES), dtype=np.float64).reshape(4, len(FEATURES))
     metadata = [
         ["batch-id-0", "2026-01-01T00:00:00", 0.0, []],
@@ -148,10 +84,13 @@ async def test_batch_write_maintains_index_without_rebuild(tmp_path: Path) -> No
         ]
     )
 
-    assert await storage.lookup_row(MODEL, "batch-id-3") == 3
-    assert await storage.lookup_row(MODEL, "batch-id-0") == 0
+    explanation = await storage.explanation_rows(MODEL, "batch-id-3", 5)
+    assert explanation is not None
+    instance, background, names = explanation
+    assert names == FEATURES
+    np.testing.assert_array_equal(instance[0], rows[3])
     # Row 1 is tagged synthetic, so the background is rows 0 and 2, ascending.
-    assert await storage.organic_tail(MODEL, exclude_row=None, count=5) == [0, 2, 3]
+    np.testing.assert_array_equal(background, rows[[0, 2]])
 
 
 @pytest.mark.asyncio
@@ -181,73 +120,18 @@ async def test_second_batch_appends_to_the_index(tmp_path: Path) -> None:
         ]
     )
 
-    assert await storage.lookup_row(MODEL, "a-1") == 1
-    assert await storage.lookup_row(MODEL, "b-0") == 2
-    assert await storage.lookup_row(MODEL, "b-1") == 3
-
-
-@pytest.mark.asyncio
-async def test_backfill_indexes_every_stored_model(tmp_path: Path) -> None:
-    """The backfill warms each model's index and is idempotent."""
-    storage = _storage(tmp_path)
-    for model in ("model-a", "model-b"):
-        await storage.write_data_batch(
-            [
-                (f"{model}{INPUT_SUFFIX}", np.zeros((2, len(FEATURES))), FEATURES),
-                (
-                    f"{model}{METADATA_SUFFIX}",
-                    np.array(
-                        [[f"{model}-0", "t", 0.0, []], [f"{model}-1", "t", 1.0, []]],
-                        dtype=object,
-                    ),
-                    METADATA_COLUMNS,
-                ),
-            ]
-        )
-
-    from trustyai_service.service.data.storage.backfill import backfill  # noqa: PLC0415
-
-    first, failures_first = await backfill(storage)
-    second, failures_second = await backfill(storage)
-    assert failures_first == failures_second == []
-    assert first == second == {"model-a": 2, "model-b": 2}
-    assert await storage.lookup_row("model-b", "model-b-1") == 1
-
-
-@pytest.mark.asyncio
-async def test_organic_tail_reads_only_the_newest_window(tmp_path: Path) -> None:
-    """Tail selection stays correct when the excluded target is the newest row."""
-    storage = _storage(tmp_path)
-    rows = 200
-    await storage.write_data_batch(
-        [
-            (f"{MODEL}{INPUT_SUFFIX}", np.zeros((rows, len(FEATURES))), FEATURES),
-            (
-                f"{MODEL}{METADATA_SUFFIX}",
-                np.array(
-                    [
-                        [f"row-{position}", "t", float(position), []]
-                        for position in range(rows)
-                    ],
-                    dtype=object,
-                ),
-                METADATA_COLUMNS,
-            ),
-        ]
-    )
-    # 199 is the newest row and must be excluded, so the window slides one back.
-    assert await storage.organic_tail(MODEL, exclude_row=199, count=5) == [
-        194,
-        195,
-        196,
-        197,
-        198,
-    ]
-    assert await storage.organic_tail(MODEL, exclude_row=None, count=3) == [
-        197,
-        198,
-        199,
-    ]
+    for prediction_id, expected in (
+        ("a-0", 0.0),
+        ("a-1", 0.0),
+        ("b-0", 1.0),
+        ("b-1", 1.0),
+    ):
+        explanation = await storage.explanation_rows(MODEL, prediction_id, 4)
+        assert explanation is not None, prediction_id
+        instance, _background, names = explanation
+        assert names == FEATURES
+        assert instance.shape == (1, len(FEATURES))
+        np.testing.assert_array_equal(instance[0], np.full(len(FEATURES), expected))
 
 
 @pytest.mark.asyncio
@@ -273,10 +157,12 @@ async def test_index_failure_does_not_fail_ingest(
             (f"{MODEL}{METADATA_SUFFIX}", metadata, METADATA_COLUMNS),
         ]
     )
-
-    assert await storage.dataset_rows(f"{MODEL}{INPUT_SUFFIX}") == 2
     monkeypatch.setattr(pvc_index, "record", original)
-    assert await storage.lookup_row(MODEL, "fail-1") == 1
+
+    # The batch committed; the index was invalidated, so a read falls back
+    # to the scan path instead of serving stale rows.
+    assert await storage.dataset_rows(f"{MODEL}{INPUT_SUFFIX}") == 2
+    assert await storage.explanation_rows(MODEL, "fail-1", 5) is None
 
 
 @pytest.mark.asyncio
@@ -305,102 +191,8 @@ async def test_partial_index_append_is_invalidated(
     )
     monkeypatch.setattr(pvc_index, "record", original)
 
-    assert await storage.lookup_row(MODEL, "partial-1") == 1
-
-
-class _ReadOnlyContext:
-    """H5PYContext double that refuses write-mode opens."""
-
-    def __init__(self, parent, dataset_name, mode):  # noqa: ANN001, ANN204
-        self.parent = parent
-        self.dataset_name = dataset_name
-        self.mode = mode
-        self.filename = parent._get_filename(dataset_name)
-
-    def __enter__(self):  # noqa: ANN204
-        if self.mode == "a":
-            msg = "read-only mount"
-            raise OSError(msg)
-        from pathlib import Path as _Path  # noqa: PLC0415
-
-        if not _Path(self.filename).exists():
-            from trustyai_service.service.data.storage.pvc import (  # noqa: PLC0415
-                MissingH5PYDataError,
-            )
-
-            raise MissingH5PYDataError(self.dataset_name)
-        import h5py  # noqa: PLC0415
-
-        self.db = h5py.File(self.filename, mode="r")
-        return self.db
-
-    def __exit__(self, *_args):  # noqa: ANN002, ANN204
-        if hasattr(self, "db"):
-            self.db.close()
-
-
-@pytest.mark.asyncio
-async def test_read_only_mount_degrades_instead_of_crashing(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A read-only mount never rebuilds; reads degrade to scan/None/0."""
-    storage = _storage(tmp_path)
-    ids = await _write_model(storage)
-    await storage.rebuild_explainer_index(MODEL)
-    # Stale the index without the ingest hook: a raw write grows the dataset.
-    await storage.write_data(
-        f"{MODEL}{INPUT_SUFFIX}", np.zeros((1, len(FEATURES))), FEATURES
-    )
-    await storage.write_data(
-        f"{MODEL}{METADATA_SUFFIX}",
-        [["late-id", "2026-01-01T00:09:00", False, ""]],
-        METADATA_COLUMNS,
-    )
-
-    monkeypatch.setattr(
-        "trustyai_service.service.data.storage.pvc.H5PYContext", _ReadOnlyContext
-    )
-
-    assert await storage.lookup_row(MODEL, ids[0]) == 0
-    # The stale index on a read-only mount cannot serve the background.
-    with pytest.raises(OSError, match="read-only mount"):
-        await storage.organic_tail(MODEL, exclude_row=None, count=2)
-    assert await storage.data_version(MODEL) > 0
-
-
-@pytest.mark.asyncio
-async def test_rebuild_clamps_metadata_skew_to_input_rows(tmp_path: Path) -> None:
-    """A metadata/input skew builds a lagging index, never a leading one."""
-    storage = _storage(tmp_path)
-    await storage.write_data(
-        f"{MODEL}{INPUT_SUFFIX}", np.zeros((2, len(FEATURES))), FEATURES
-    )
-    metadata = [[f"id-{position}", "t", False, ""] for position in range(3)]
-    await storage.write_data(
-        f"{MODEL}{METADATA_SUFFIX}", np.array(metadata, dtype=object), METADATA_COLUMNS
-    )
-
-    stats = await storage.rebuild_explainer_index(MODEL)
-
-    assert stats.indexed_rows == 2
-    assert await storage.lookup_row(MODEL, "id-0") == 0
-    assert await storage.lookup_row(MODEL, "id-2") is None
-
-
-@pytest.mark.asyncio
-async def test_corrupt_index_ids_trigger_full_rebuild(tmp_path: Path) -> None:
-    """Garbage id bytes do not crash the read path; the index rebuilds."""
-    storage = _storage(tmp_path)
-    ids = await _write_model(storage)
-    await storage.rebuild_explainer_index(MODEL)
-    from trustyai_service.service.data.storage.pvc import H5PYContext  # noqa: PLC0415
-
-    with H5PYContext(storage, f"{MODEL}{INPUT_SUFFIX}", "a") as db:
-        ds = db[f"{pvc_index.INDEX_GROUP}/{pvc_index._IDS}"]
-        ds[0] = b"\xff\xfe\xfd-not-utf8"
-
-    assert await storage.lookup_row(MODEL, ids[0]) == 0
+    # The append failed, so the index must self-invalidate; the caller scans.
+    assert await storage.explanation_rows(MODEL, "partial-1", 5) is None
 
 
 @pytest.mark.asyncio
@@ -423,55 +215,8 @@ async def test_rebuild_uses_deserialized_metadata(
 
     assert calls >= 1
     assert stats.indexed_rows == len(ids)
-    assert await storage.lookup_row(MODEL, ids[0]) == 0
-
-
-@pytest.mark.asyncio
-async def test_backfill_isolates_a_failing_model(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """One broken model does not abort the rest of the backfill."""
-    storage = _storage(tmp_path)
-    for model, rows in (("good-model", 2), ("bad-model", 1)):
-        await storage.write_data(
-            f"{model}{INPUT_SUFFIX}", np.zeros((rows, len(FEATURES))), FEATURES
-        )
-        await storage.write_data(
-            f"{model}{METADATA_SUFFIX}",
-            np.array([[f"{model}-0", "t", False, ""]] * rows, dtype=object),
-            METADATA_COLUMNS,
-        )
-
-    original_read_data = storage.read_data
-
-    async def selective_read_data(dataset_name, *args, **kwargs):  # noqa: ANN001, ANN003, ANN002, ANN202
-        if "bad-model" in dataset_name:
-            msg = "corrupt metadata"
-            raise ValueError(msg)
-        return await original_read_data(dataset_name, *args, **kwargs)
-
-    monkeypatch.setattr(storage, "read_data", selective_read_data)
-
-    from trustyai_service.service.data.storage.backfill import backfill  # noqa: PLC0415
-
-    indexed, failures = await backfill(storage)
-
-    assert indexed == {"good-model": 2}
-    assert failures == ["bad-model"]
-
-
-@pytest.mark.asyncio
-async def test_index_missing_format_version_rebuilds(tmp_path: Path) -> None:
-    """An index without a format marker is treated as absent and rebuilt."""
-    from trustyai_service.service.data.storage.pvc import H5PYContext  # noqa: PLC0415
-
-    storage = _storage(tmp_path)
-    ids = await _write_model(storage)
-    await storage.rebuild_explainer_index(MODEL)
-    with H5PYContext(storage, f"{MODEL}{INPUT_SUFFIX}", "a") as db:
-        del db[pvc_index.INDEX_GROUP].attrs["format_version"]
-
-    assert await storage.lookup_row(MODEL, ids[0]) == 0
+    explanation = await storage.explanation_rows(MODEL, ids[0], 4)
+    assert explanation is not None
 
 
 @pytest.mark.asyncio
@@ -479,12 +224,12 @@ async def test_first_batch_is_indexed_by_ingest_not_lazily(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Ingest must record the first batch; reads must not depend on a rebuild."""
-    storage = _storage(tmp_path)
 
     async def fail_rebuild(_model_id: str) -> None:
         msg = "rebuild_explainer_index must not be called"
         raise AssertionError(msg)
 
+    storage = _storage(tmp_path)
     monkeypatch.setattr(storage, "rebuild_explainer_index", fail_rebuild)
     rows = np.arange(4 * len(FEATURES), dtype=np.float64).reshape(4, len(FEATURES))
     metadata = [
@@ -504,65 +249,8 @@ async def test_first_batch_is_indexed_by_ingest_not_lazily(
         ]
     )
 
-    assert await storage.lookup_row(MODEL, "first-id-3") == 3
-
-
-@pytest.mark.asyncio
-async def test_clamped_index_is_not_rebuilt_per_request(tmp_path: Path) -> None:
-    """A permanently clamped index is rebuilt once, not once per read."""
-    storage = _storage(tmp_path)
-    await storage.write_data(
-        f"{MODEL}{INPUT_SUFFIX}", np.zeros((3, len(FEATURES))), FEATURES
-    )
-    # Metadata shorter than input: a state no rebuild can repair.
-    await storage.write_data(
-        f"{MODEL}{METADATA_SUFFIX}",
-        np.array([["id-0", "t", 0.0, []]], dtype=object),
-        METADATA_COLUMNS,
-    )
-
-    assert await storage.lookup_row(MODEL, "id-0") == 0
-    futile_before = dict(storage._rebuild_futile)
-    assert await storage.lookup_row(MODEL, "id-0") == 0
-    assert storage._rebuild_futile == futile_before
-
-
-@pytest.mark.asyncio
-async def test_corrupt_index_row_values_trigger_rebuild_not_wrong_rows(
-    tmp_path: Path,
-) -> None:
-    """Row values outside the input range are rejected, not served."""
-    storage = _storage(tmp_path)
-    ids = await _write_model(storage)
-    await storage.rebuild_explainer_index(MODEL)
-    with H5PYContext(storage, f"{MODEL}{INPUT_SUFFIX}", "a") as db:
-        ds = db[f"{pvc_index.INDEX_GROUP}/{pvc_index._ROWS}"]
-        for position in range(ds.shape[0]):
-            ds[position] = -(position + 1)
-
-    # The corrupt view must not serve, and a rebuild recovers the truth.
-    assert await storage.lookup_row(MODEL, ids[0]) == 0
-
-
-@pytest.mark.asyncio
-async def test_stale_index_serves_clamped_prefix(tmp_path: Path) -> None:
-    """A behind-the-data index is served as clamped prefix, not as an error."""
-    storage = _storage(tmp_path)
-    ids = await _write_model(storage)
-    await storage.rebuild_explainer_index(MODEL)
-
-    # Simulate an index that cannot be repaired: the rebuild becomes a no-op, so
-    # the retry observes the same disagreement.
-    async def noop_rebuild(_model_id: str) -> None:
-        return None
-
-    storage.rebuild_explainer_index = noop_rebuild  # type: ignore[method-assign]
-    # Appending rows the index has not seen makes it disagree with the data.
-    await storage.write_data(
-        f"{MODEL}{INPUT_SUFFIX}", np.zeros((1, len(FEATURES))), FEATURES
-    )
-
-    # The behind-the-data index is served as a clamped prefix: in-range ids
-    # resolve, out-of-range ids report a miss so callers fall back to scan.
-    assert await storage.explanation_rows(MODEL, ids[0], 2) is not None
-    assert await storage.explanation_rows(MODEL, "never-indexed-id", 2) is None
+    explanation = await storage.explanation_rows(MODEL, "first-id-3", 4)
+    assert explanation is not None
+    instance, _background, names = explanation
+    assert names == FEATURES
+    np.testing.assert_array_equal(instance[0], rows[3])

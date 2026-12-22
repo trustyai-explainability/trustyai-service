@@ -11,7 +11,6 @@ from trustyai_service.service.config import feature_flags
     ("env_value", "expected"),
     [
         ("scan", "scan"),
-        ("shadow", "shadow"),
         ("index", "index"),
         ("  INDEX  ", "index"),
         ("nonsense", "index"),

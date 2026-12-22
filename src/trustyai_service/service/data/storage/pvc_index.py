@@ -340,7 +340,7 @@ def scan_lookup(db: h5py.File, prediction_id: str) -> int | None:
 def organic_tail(db: h5py.File, exclude_row: int | None, count: int) -> list[int]:
     """Return the newest `count` organic rows in ascending row order.
 
-    Ascending order matches what the scan path returns, so a shadow comparison can
+    Ascending order matches what the scan path returns.
     be exact rather than set-based.
     """
     if not index_exists(db) or count < 1:

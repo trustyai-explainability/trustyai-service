@@ -1,4 +1,4 @@
-"""Tests for the index read path and shadow comparison in the loader."""
+"""Tests for the index read path in the loader."""
 
 from __future__ import annotations
 
@@ -66,17 +66,14 @@ def _load(storage: PVCStorage, prediction_id: str) -> LocalExplanationData:
     )
 
 
-@pytest.mark.parametrize("mode", ["index", "shadow"])
-def test_index_and_scan_agree(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
-) -> None:
+def test_index_and_scan_agree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The indexed read returns exactly what the scan returns."""
     storage, prediction_id = asyncio.run(_seeded_storage(tmp_path))
 
     monkeypatch.setattr(feature_flags, "EXPLAINER_INDEX_MODE", "scan")
     scanned = _load(storage, prediction_id)
 
-    monkeypatch.setattr(feature_flags, "EXPLAINER_INDEX_MODE", mode)
+    monkeypatch.setattr(feature_flags, "EXPLAINER_INDEX_MODE", "index")
     indexed = _load(storage, prediction_id)
 
     assert indexed.feature_names == scanned.feature_names
@@ -179,46 +176,6 @@ def test_read_only_stale_index_falls_back_to_scan(
     assert len(loaded.background) == 2
 
 
-def test_shadow_scan_failure_does_not_fail_the_request(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Shadow comparison is observational; a scan failure serves the index."""
-    storage, prediction_id = asyncio.run(_seeded_storage(tmp_path))
-    monkeypatch.setattr(feature_flags, "EXPLAINER_INDEX_MODE", "shadow")
-
-    async def fail_scan(*_args: object, **_kwargs: object) -> None:
-        msg = "simulated scan failure"
-        raise LocalDataError(msg)
-
-    monkeypatch.setattr(loader_module, "_load_by_scanning", fail_scan)
-    loaded = _load(storage, prediction_id)
-
-    assert loaded.prediction_id == prediction_id
-
-
-def test_shadow_scan_failure_records_a_zero_rows_scanned_observation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A shadow scan that examines nothing still records an observation."""
-    storage, prediction_id = asyncio.run(_seeded_storage(tmp_path))
-    monkeypatch.setattr(feature_flags, "EXPLAINER_INDEX_MODE", "shadow")
-
-    async def fail_scan(*_args: object, **_kwargs: object) -> None:
-        msg = "simulated scan failure"
-        raise LocalDataError(msg)
-
-    recorded: list[float] = []
-
-    def spy_record_scan(rows: int) -> None:
-        recorded.append(float(rows))
-
-    monkeypatch.setattr(loader_module, "_load_by_scanning", fail_scan)
-    monkeypatch.setattr(loader_module.metrics, "record_scan", spy_record_scan)
-    _load(storage, prediction_id)
-
-    assert recorded == [0.0]
-
-
 def test_index_path_without_organic_background_matches_scan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -248,11 +205,11 @@ def test_index_path_without_organic_background_matches_scan(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["index", "shadow"])
+@pytest.mark.asyncio
 async def test_index_path_serves_serialized_rows_via_scan(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Serialized (is_bytes) input data falls back to the scan path, both modes."""
+    """Serialized (is_bytes) input data falls back to the scan path."""
     storage = PVCStorage(data_directory=str(tmp_path), data_file="loader.hdf5")
     # Object-dtype cells serialize to gzip blobs; the scan path rejects them
     # with its typed data error. The index path must do the same, never serve
@@ -277,7 +234,7 @@ async def test_index_path_serves_serialized_rows_via_scan(
     )
     await storage.rebuild_explainer_index(MODEL)
 
-    monkeypatch.setattr(feature_flags, "EXPLAINER_INDEX_MODE", mode)
+    monkeypatch.setattr(feature_flags, "EXPLAINER_INDEX_MODE", "index")
     with pytest.raises(LocalDataError):
         await loader_module.load_local_explanation_data(
             MODEL, "pred-2", BACKGROUND, storage_interface=storage
@@ -366,7 +323,7 @@ def test_index_path_missing_aliases_falls_back_to_scan(
 async def test_index_path_non_finite_input_matches_scan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Non-finite inputs are rejected, not silently served, on the index path."""
+    """Non-finite inputs are rejected, not silently served, on both read paths."""
     storage = PVCStorage(data_directory=str(tmp_path), data_file="loader.hdf5")
     inputs = np.arange(5 * len(FEATURES), dtype=np.float64).reshape(5, len(FEATURES))
     inputs[2, 0] = np.nan
@@ -389,52 +346,6 @@ async def test_index_path_non_finite_input_matches_scan(
             )
 
 
-@pytest.mark.asyncio
-async def test_permanently_short_metadata_does_not_rebuild_per_read(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Prefix-short metadata is served from the clamped index, no rebuild loop."""
-    storage = PVCStorage(data_directory=str(tmp_path), data_file="loader.hdf5")
-    inputs = np.arange(3 * len(FEATURES), dtype=np.float64).reshape(3, len(FEATURES))
-    await storage.write_data(f"{MODEL}{INPUT_SUFFIX}", inputs, FEATURES)
-    # Metadata is a prefix of the input rows: the index can cover rows 0..1;
-    # row 2 has no metadata and is simply not in the index.
-    metadata = [
-        ["pred-0", "2026-01-01T00:00:00", 0.0, []],
-        ["pred-2", "2026-01-01T00:00:02", 2.0, []],
-    ]
-    await storage.write_data(
-        f"{MODEL}{METADATA_SUFFIX}", np.array(metadata, dtype=object), METADATA_COLUMNS
-    )
-
-    calls = 0
-    original_rebuild = storage.rebuild_explainer_index
-
-    async def counting_rebuild(*args: object, **kwargs: object) -> object:
-        nonlocal calls
-        calls += 1
-        return await original_rebuild(*args, **kwargs)
-
-    monkeypatch.setattr(storage, "rebuild_explainer_index", counting_rebuild)
-    monkeypatch.setattr(feature_flags, "EXPLAINER_INDEX_MODE", "index")
-
-    async def load_row0() -> tuple[object, object]:
-        result = await load_local_explanation_data(
-            MODEL, "pred-2", BACKGROUND, storage_interface=storage
-        )
-        return result.instance, result.background
-
-    first_instance, _ = await load_row0()
-    calls_after_first = calls
-    second_instance, _ = await load_row0()
-
-    np.testing.assert_array_equal(first_instance, np.asarray([2.0, 3.0]))
-    np.testing.assert_array_equal(second_instance, np.asarray([2.0, 3.0]))
-    # The first read triggers one rebuild; the second is served without one.
-    assert calls_after_first == 1
-    assert calls == calls_after_first
-
-
 def _fallback_count(reason: str) -> float:
     """Read the fallback counter for one reason label."""
     from prometheus_client import REGISTRY  # noqa: PLC0415
@@ -454,12 +365,8 @@ def test_unusable_index_falls_back_to_scan_and_is_counted(
     before = _fallback_count("unusable")
 
     async def unusable(*_args: object, **_kwargs: object) -> None:
-        from trustyai_service.service.data.storage.storage_interface import (  # noqa: PLC0415
-            IndexUnusableError,
-        )
-
         message = "index unusable"
-        raise IndexUnusableError(message)
+        raise OSError(message)
 
     monkeypatch.setattr(storage, "explanation_rows", unusable)
     result = _load(storage, prediction_id)
@@ -496,9 +403,5 @@ def test_fallback_metric_series_exist_at_import() -> None:
         REGISTRY.get_sample_value(
             "trustyai_explanation_index_fallback_total", {"reason": "unusable"}
         )
-        is not None
-    )
-    assert (
-        REGISTRY.get_sample_value("trustyai_explanation_index_rebuild_total")
         is not None
     )

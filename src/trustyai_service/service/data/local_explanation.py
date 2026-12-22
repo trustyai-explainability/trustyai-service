@@ -18,9 +18,6 @@ from trustyai_service.service.constants import (
     METADATA_TIMESTAMP_COL,
 )
 from trustyai_service.service.data.storage import get_global_storage_interface
-from trustyai_service.service.data.storage.storage_interface import (
-    IndexUnusableError,
-)
 from trustyai_service.service.data.synthetic_tags import is_synthetic_tag
 from trustyai_service.service.explainers.local import metrics
 from trustyai_service.service.explainers.local.error_mapping import (
@@ -416,30 +413,6 @@ async def load_local_explanation_data(
                 metrics.record_index_fallback("unusable")
                 indexed = None
             if indexed is not None:
-                if mode == "shadow":
-                    try:
-                        scanned = await _load_by_scanning(
-                            storage,
-                            model_id,
-                            normalized_prediction_id,
-                            max_background_rows,
-                        )
-                    except (LocalDataError, OSError) as exc:
-                        # Shadow comparison must not turn a valid indexed result into a
-                        # failed request. A scan that examined nothing still owes one
-                        # rows_scanned observation so gate A6/A7 see a signal.
-                        logger.warning(
-                            "shadow scan failed for model=%s; serving the indexed result",
-                            model_id,
-                            exc_info=exc,
-                        )
-                        metrics.record_scan(0)
-                    else:
-                        _compare_index_and_scan(indexed=indexed, scanned=scanned)
-                else:
-                    # Pure index mode: a zero records the hit; shadow mode
-                    # records the comparison scan's rows_scanned instead.
-                    metrics.record_index_hit()
                 return indexed
 
         return await _load_by_scanning(
@@ -471,17 +444,13 @@ async def _load_from_index(
     except NotImplementedError:
         metrics.record_index_fallback("unsupported")
         return None
-    except IndexUnusableError:
-        # The index could not prove where the row is; the scan still can.
-        metrics.record_index_fallback("unusable")
-        return None
     if rows is None:
         # A lagging index can miss an ID that the scan path still resolves. Let
         # the caller scan rather than turning an index miss into a 404.
         # Deliberately uncounted: this covers both a genuinely missing prediction
         # id and an index that silently cannot answer; flat fallback_total means
         # "the learnable causes", and rows_scanned remains the signal for this
-        # class. See PR #477 for the accepted trade-off.
+        # class.
         return None
     instance, background, feature_names = rows
     feature_names = [str(name) for name in feature_names]
@@ -509,31 +478,6 @@ async def _load_from_index(
         feature_names=feature_names,
         background=background,
     )
-
-
-def _compare_index_and_scan(
-    *, indexed: LocalExplanationData, scanned: LocalExplanationData
-) -> None:
-    """Log a mismatch between the indexed and scanned views of one request.
-
-    Shadow mode serves the indexed result either way: the comparison proves the
-    index before it is trusted, it does not gate the request.
-    """
-    mismatch = (
-        indexed.feature_names != scanned.feature_names
-        or not np.array_equal(indexed.instance, scanned.instance)
-        or not np.array_equal(indexed.background, scanned.background)
-    )
-    if mismatch:
-        metrics.record_index_mismatch()
-        logger.error(
-            "explainer index and scan disagree",
-            extra={
-                "model_name": indexed.model_id,
-                "indexed_rows": int(indexed.background.shape[0]),
-                "scanned_rows": int(scanned.background.shape[0]),
-            },
-        )
 
 
 async def _load_by_scanning(
