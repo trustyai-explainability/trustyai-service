@@ -25,7 +25,8 @@ def _optional_module_available(module_name: str) -> bool:
 _LIME_AVAILABLE = _optional_module_available("lime")
 _MINIMUM_SAMPLE_COUNT = 2
 _LIME_ALLOCATION_BUDGET_BYTES = 512 * 1024 * 1024
-_DENSE_NEIGHBORHOOD_ARRAY_COUNT = 3
+_LIME_NEIGHBORHOOD_ARRAY_COUNT = 6
+_BACKGROUND_ARRAY_COUNT = 2
 _FLOAT_BYTES = np.dtype(np.float64).itemsize
 _MAX_RANDOM_STATE_SEED = 2**32 - 1
 
@@ -49,7 +50,7 @@ def _load_lime_explainer() -> Callable[..., object]:
     try:
         module = import_module("lime.lime_tabular")
         constructor = module.LimeTabularExplainer
-    except (AttributeError, ImportError) as exc:
+    except Exception as exc:
         raise LIMEUnavailableError from exc
     return cast("Callable[..., object]", constructor)
 
@@ -164,19 +165,25 @@ def _validate_allocation_budget(
     sample_count: int,
     *,
     prediction_width: int | None = None,
+    background_rows: int | None = None,
 ) -> None:
     """Reject dense LIME neighborhoods whose estimated peak exceeds the budget.
 
-    The budget covers the three dense neighborhood arrays, and, when the
-    caller knows the negotiated output width, the prediction-output matrix
-    LIME fits on (plus the provider's transient concatenate copy). Callers
-    that have not yet negotiated the model contract pass ``None`` and get the
-    neighborhood-only estimate.
+    LIME 0.2.x materializes roughly five dense neighborhood-sized arrays on
+    its default feature-selection path (data, inverse, scaled data, a
+    standardization temporary, and the Ridge fit copy). Six are budgeted to
+    leave margin. When known, the estimate also includes the prediction-output
+    matrix and its transient concatenate copy, plus the stored background and
+    the loader's concatenate copy.
     """
     feature_count = int(np.asarray(instance).size)
     estimated_bytes = (
-        _DENSE_NEIGHBORHOOD_ARRAY_COUNT * sample_count * feature_count * _FLOAT_BYTES
+        _LIME_NEIGHBORHOOD_ARRAY_COUNT * sample_count * feature_count * _FLOAT_BYTES
     )
+    if background_rows is not None:
+        estimated_bytes += (
+            _BACKGROUND_ARRAY_COUNT * background_rows * feature_count * _FLOAT_BYTES
+        )
     if prediction_width is not None:
         estimated_bytes += (
             _PREDICTION_OUTPUT_MATRIX_COUNT
@@ -205,20 +212,25 @@ def create_lime_explainer(
     feature_names: Sequence[str],
     *,
     classification: bool,
-    kernel_width: float = 0.75,
+    kernel_width: float | None = None,
     seed: int | None = None,
 ) -> object:
-    """Create a LIME tabular explainer for the supplied background data."""
+    """Create a LIME tabular explainer for the supplied background data.
+
+    ``kernel_width=None`` preserves LIME's own default, which scales with
+    ``sqrt(feature_count)``. Passing a fixed width overrides that scaling and
+    collapses the kernel for wider feature spaces.
+    """
     if not isinstance(classification, bool):
         msg = "classification must be a bool"
         raise TypeError(msg)
-    if (
+    if kernel_width is not None and (
         isinstance(kernel_width, bool)
         or not isinstance(kernel_width, Real)
         or not np.isfinite(kernel_width)
         or kernel_width <= 0.0
     ):
-        msg = "kernel_width must be a finite positive number"
+        msg = "kernel_width must be a finite positive number or None"
         raise ValueError(msg)
     seed_value = _seed_value(seed)
     constructor = _load_lime_explainer()

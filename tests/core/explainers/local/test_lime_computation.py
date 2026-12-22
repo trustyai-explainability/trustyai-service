@@ -760,3 +760,23 @@ def test_confidence_all_degenerate_samples_fail_loudly() -> None:
             seed=None,
             label=None,
         )
+
+
+def test_default_kernel_width_scales_with_feature_count() -> None:
+    """The default must keep LIME's sqrt(features) * 0.75 scaling."""
+    for feature_count in (2, 10, 50):
+        explainer = create_lime_explainer(
+            np.random.default_rng(0).normal(size=(20, feature_count)),
+            [f"f{index}" for index in range(feature_count)],
+            classification=False,
+        )
+        kernel = explainer.base.kernel_fn
+        expected = np.sqrt(feature_count) * 0.75
+        assert kernel.keywords["kernel_width"] == pytest.approx(expected)
+
+
+def test_allocation_budget_includes_background_copies() -> None:
+    """The guard must account for the stored background and its loader copy."""
+    instance = np.zeros(100)
+    with pytest.raises(LIMEAllocationError, match="bounded memory allocation budget"):
+        _validate_allocation_budget(instance, 100_000, background_rows=100_000)

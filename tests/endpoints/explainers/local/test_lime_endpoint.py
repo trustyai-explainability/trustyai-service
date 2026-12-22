@@ -362,10 +362,10 @@ def test_over_budget_output_width_is_rejected_before_inference(
     assert execution.calls == []
 
 
-def test_constant_background_columns_are_rejected_with_400(
+def test_constant_background_columns_are_supported(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Surface a deterministic data defect instead of poisoned LIME fits."""
+    """LIME's scaler handles constant columns; do not reject valid backgrounds."""
     execution = _FakeExecution()
     data = LocalExplanationData(
         model_id="model",
@@ -381,8 +381,7 @@ def test_constant_background_columns_are_rejected_with_400(
         json=_payload(explainer={"confidence": 1.0}),
     )
 
-    assert response.status_code == HTTPStatus.BAD_REQUEST
-    assert response.json()["detail"]["code"] == "data_invalid"
+    assert response.status_code == HTTPStatus.OK
 
 
 def test_lime_allocation_guard_maps_to_invalid_request(
