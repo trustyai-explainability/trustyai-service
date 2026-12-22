@@ -20,7 +20,6 @@ from .model_provider import (
     ProviderInvalidRequestError,
     ProviderUnavailableError,
 )
-from .types import PredictionSource
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -404,19 +403,6 @@ def _read_transport_config(*, require_allowlist: bool) -> HttpTransportConfig:
     )
 
 
-def get_transport_config(
-    prediction_source: PredictionSource = PredictionSource.MODEL,
-) -> HttpTransportConfig | None:
-    """Resolve deployment transport settings only for MODEL executions."""
-    if prediction_source == PredictionSource.SURROGATE:
-        return None
-    if prediction_source != PredictionSource.MODEL:
-        _configuration_error("Invalid prediction source")
+def get_transport_config() -> HttpTransportConfig:
+    """Read deployed-model transport settings at execution creation."""
     return _read_transport_config(require_allowlist=True)
-
-
-def resolve_transport_config(
-    prediction_source: PredictionSource,
-) -> HttpTransportConfig | None:
-    """Resolve transport settings after selecting the prediction source."""
-    return get_transport_config(prediction_source)
