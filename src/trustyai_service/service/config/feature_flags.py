@@ -37,16 +37,15 @@ def _flag(name: str, *, default: bool) -> bool:
 
 
 EXPLAINER_INDEX_ENV = "TRUSTYAI_EXPLAINER_INDEX"
-EXPLAINER_INDEX_MODES = ("scan", "shadow", "index")
+EXPLAINER_INDEX_MODES = ("scan", "index")
 _DEFAULT_INDEX_MODE = "index"
 
 
 def _index_mode() -> str:
-    """Read the explainer read-path mode: ``scan``, ``shadow`` or ``index``.
+    """Read the explainer read-path mode: ``scan`` or ``index``.
 
-    ``scan`` reads storage the pre-index way, ``shadow`` reads the index and also
-    runs the scan to compare, ``index`` trusts the index. ``index`` is the default
-    once shadow traffic has been clean for a release. Unknown values fall back
+    ``scan`` reads storage the pre-index way, ``index`` serves from the
+    index with the scan as an internal fallback. Unknown values fall back
     to the default with a warning rather than failing the service at import time.
     """
     env = os.getenv(EXPLAINER_INDEX_ENV)
