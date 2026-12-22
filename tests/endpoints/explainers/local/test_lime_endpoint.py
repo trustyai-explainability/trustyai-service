@@ -36,6 +36,7 @@ from trustyai_service.service.explainers.local.model_provider import (
     ProviderDeadlineError,
     ProviderInvalidRequestError,
     ProviderInvalidResponseError,
+    ProviderRequestContractError,
     ProviderUnavailableError,
     ProviderUnsupportedModelError,
 )
@@ -1020,3 +1021,61 @@ def test_worker_cleanup_runs_when_lime_core_fails(
     assert response.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
     assert "private LIME failure" not in response.text
     assert execution.close_calls == 1
+
+
+def test_success_log_reports_the_metadata_source(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Carry the request-fallback marker into the completion log."""
+    execution = _FakeExecution()
+    execution.metadata_source = "request_fallback"
+    _install_successful_worker(monkeypatch, execution=execution)
+    caplog.set_level(logging.INFO, logger=local_lime.__name__)
+
+    response = TestClient(_app()).post("/explainers/local/lime", json=_payload())
+
+    assert response.status_code == HTTPStatus.OK, response.text
+    complete = next(
+        record
+        for record in caplog.records
+        if record.getMessage() == "local_explanation_complete"
+    )
+    assert complete.metadata_source == "request_fallback"
+
+
+def test_fallback_output_width_is_not_budgeted_from_placeholder() -> None:
+    """The fallback placeholder width must not size the LIME allocation guard."""
+    execution = SimpleNamespace(
+        metadata=SimpleNamespace(output_shape=(-1,)),
+        metadata_source="request_fallback",
+    )
+    assert local_lime._output_width(execution) is None
+
+
+def test_failure_log_reports_fallback_metadata_source(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The missing-name contract failure must identify the fallback path."""
+    _install_successful_worker(monkeypatch, execution=_FakeExecution())
+    error = ProviderRequestContractError(
+        "Model metadata declares no tensors; set input_name and output_name"
+    )
+    error.metadata_source = "request_fallback"
+
+    def fail_execution(*_args: object, **_kwargs: object) -> object:
+        raise error
+
+    monkeypatch.setattr(local_lime, "create_prediction_execution", fail_execution)
+    caplog.set_level(logging.WARNING, logger=local_lime.__name__)
+
+    response = TestClient(_app()).post("/explainers/local/lime", json=_payload())
+
+    assert response.status_code == HTTPStatus.BAD_REQUEST
+    failure = next(
+        record
+        for record in caplog.records
+        if record.getMessage() == "local_explanation_failed"
+    )
+    assert failure.metadata_source == "request_fallback"

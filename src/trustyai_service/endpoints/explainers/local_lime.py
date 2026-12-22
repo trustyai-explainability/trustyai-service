@@ -139,6 +139,7 @@ class _LIMEWorkerResult:
     output_name: str | None
     provider_latency: float | None
     inference_batch_count: int | None
+    metadata_source: str | None = None
 
 
 def _prediction_output(
@@ -153,6 +154,8 @@ def _prediction_output(
 
 def _output_width(execution: PredictionExecution) -> int | None:
     """Return the negotiated flat output width, or None when unknowable."""
+    if getattr(execution, "metadata_source", None) == "request_fallback":
+        return None
     metadata = getattr(execution, "metadata", None)
     shape = tuple(getattr(metadata, "output_shape", None) or ())
     if not shape:
@@ -216,6 +219,7 @@ def _worker(
                 input_name=model.input_name,
                 output_name=model.output_name,
                 task=model.task,
+                input_datatype=model.input_datatype,
             ),
             data,
             deadline,
@@ -289,7 +293,7 @@ def _worker(
         _remaining(deadline)
         capture = observability or LocalExplanationObservability()
         capture.capture(execution)
-        provider_latency, inference_batch_count = capture.snapshot()
+        provider_latency, inference_batch_count, metadata_source = capture.snapshot()
         return _LIMEWorkerResult(
             result=explanation,
             lower_bounds=lower_bounds,
@@ -299,6 +303,7 @@ def _worker(
             output_name=execution.resolved_output_name,
             provider_latency=provider_latency,
             inference_batch_count=inference_batch_count,
+            metadata_source=metadata_source,
         )
     finally:
         if execution is not None:
@@ -417,6 +422,7 @@ async def local_lime_explanation(
             "latency_seconds": time.monotonic() - started,
             "provider_latency": worker_result.provider_latency,
             "inference_batch_count": worker_result.inference_batch_count,
+            "metadata_source": worker_result.metadata_source,
             "final_status": HTTPStatus.OK,
             "error_code": None,
         },

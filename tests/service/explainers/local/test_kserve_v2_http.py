@@ -35,6 +35,7 @@ from trustyai_service.service.explainers.local.model_provider import (
     ProviderDeadlineError,
     ProviderInvalidRequestError,
     ProviderInvalidResponseError,
+    ProviderRequestContractError,
     ProviderUnavailableError,
     ProviderUnsupportedModelError,
 )
@@ -3025,7 +3026,7 @@ def test_int_inputs_reject_nonfinite_long_double_extremes(
             )
 
         def post(self, _url: str, **kwargs: object) -> _ProviderResponse:
-            posts.append(kwargs := kwargs["json"])
+            posts.append(kwargs["json"])
             return _ProviderResponse(_output_payload(shape=[1, 1], data=[0]))
 
         def close(self) -> None:
@@ -3044,6 +3045,165 @@ def test_int_inputs_reject_nonfinite_long_double_extremes(
         assert posts == []
     finally:
         provider.close()
+
+
+def test_parse_metadata_can_report_an_empty_contract() -> None:
+    """Return no contract only when the caller explicitly allows an empty one."""
+    payload = {"name": "model", "versions": ["v1"], "inputs": [], "outputs": []}
+
+    assert parse_metadata(payload, "model", allow_empty=True) is None
+    with pytest.raises(ProviderUnsupportedModelError):
+        parse_metadata(payload, "model")
+
+
+def test_fallback_decode_accepts_unnamed_outputs_and_numeric_datatypes() -> None:
+    """Decode a fallback response without a declared output name or datatype."""
+    metadata = _metadata(input_shape=(-1, 2), output_shape=(-1,))
+    cases = {"FP32": [0.2, 0.8], "INT32": [1, 2], "BOOL": [0, 1]}
+
+    for datatype, data in cases.items():
+        payload = {
+            "model_name": "model",
+            "outputs": [{"datatype": datatype, "shape": [1, 2], "data": data}],
+        }
+        result = decode_response(
+            _Response(payload), metadata, "model", None, 1, fallback_output=True
+        )
+        assert result.shape == (1, 2)
+
+
+def test_fallback_decode_selects_the_named_output_and_normalizes_scalars() -> None:
+    """Use a named output when several exist, and normalize a scalar response."""
+    metadata = _metadata(input_shape=(-1, 2), output_shape=(-1,))
+    payload = {
+        "model_name": "model",
+        "outputs": [
+            {"name": "other", "datatype": "FP32", "shape": [2], "data": [1.0, 2.0]},
+            {
+                "name": "prediction",
+                "datatype": "FP32",
+                "shape": [2],
+                "data": [3.0, 4.0],
+            },
+        ],
+    }
+
+    result = decode_response(
+        _Response(payload), metadata, "model", None, 2, fallback_output=True
+    )
+
+    assert result.shape == (2, 1)
+    np.testing.assert_allclose(result, [[3.0], [4.0]])
+
+
+def test_fallback_decode_rejects_non_numeric_malformed_or_mismatched_outputs() -> None:
+    """Keep fallback decoding as strict as the declared contract elsewhere."""
+    metadata = _metadata(input_shape=(-1, 2), output_shape=(-1,))
+
+    with pytest.raises(ProviderInvalidResponseError):
+        decode_response(
+            _Response(
+                {
+                    "model_name": "model",
+                    "outputs": [
+                        {
+                            "datatype": "BYTES",
+                            "shape": [1],
+                            "data": ["a"],
+                        }
+                    ],
+                }
+            ),
+            metadata,
+            "model",
+            None,
+            1,
+            fallback_output=True,
+        )
+
+    with pytest.raises(ProviderInvalidResponseError):
+        decode_response(
+            _Response(
+                {
+                    "model_name": "model",
+                    "outputs": [{"datatype": "FP32", "shape": [2], "data": [1.0]}],
+                }
+            ),
+            metadata,
+            "model",
+            None,
+            1,
+            fallback_output=True,
+        )
+
+    with pytest.raises(ProviderInvalidResponseError):
+        decode_response(
+            _Response(
+                {
+                    "model_name": "other",
+                    "outputs": [{"datatype": "FP32", "shape": [1], "data": [1.0]}],
+                }
+            ),
+            metadata,
+            "model",
+            None,
+            1,
+            fallback_output=True,
+        )
+
+
+def test_connect_uses_fallback_metadata_for_empty_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Use a complete request-supplied contract when metadata declares no tensors."""
+    posts: list[dict[str, object]] = []
+
+    class Client:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def get(self, _url: str, **_kwargs: object) -> _ProviderResponse:
+            return _ProviderResponse(
+                {"name": "model", "versions": ["v1"], "inputs": [], "outputs": []}
+            )
+
+        def post(self, _url: str, **kwargs: object) -> _ProviderResponse:
+            posts.append(cast("dict[str, object]", kwargs["json"]))
+            return _ProviderResponse(
+                {
+                    "model_name": "model",
+                    "outputs": [
+                        {
+                            "datatype": "FP32",
+                            "shape": [1, 2],
+                            "data": [0.2, 0.8],
+                        }
+                    ],
+                }
+            )
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(provider_module, "_load_http_client", lambda: Client)
+    fallback = PredictionMetadata("features", "predict", "FP64", "FP64", (-1, 2), (-1,))
+    provider = KServeV2HttpPredictionProvider.connect(
+        _provider_spec(input_name="features", output_name="predict"),
+        _provider_transport(),
+        timeout_seconds=2.0,
+        fallback_metadata=fallback,
+    )
+
+    try:
+        assert provider.metadata_source == "request_fallback"
+        result = provider.predict(np.asarray([[1.0, 2.0]]), timeout_seconds=1.0)
+    finally:
+        provider.close()
+
+    assert result.shape == (1, 2)
+    inputs = cast("list[dict[str, object]]", posts[0]["inputs"])
+    assert inputs[0]["name"] == "features"
+    assert inputs[0]["datatype"] == "FP64"
 
 
 def test_int_inputs_reject_values_beyond_int64_range(
@@ -3151,24 +3311,164 @@ def test_zero_row_predict_rejects_non_numeric_dtypes(
         provider.close()
 
 
+def test_connect_reports_missing_names_for_empty_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Return a safe contract error when the request cannot supply the names."""
+    closes = 0
+
+    class Client:
+        def __init__(self, **_kwargs: object) -> None:
+            self.n = 0
+
+        def get(self, _url: str, **_kwargs: object) -> _ProviderResponse:
+            return _ProviderResponse(
+                {"name": "model", "versions": ["v1"], "inputs": [], "outputs": []}
+            )
+
+        def close(self) -> None:
+            nonlocal closes
+            closes += 1
+
+    monkeypatch.setattr(provider_module, "_load_http_client", lambda: Client)
+
+    with pytest.raises(ProviderRequestContractError, match="input_name") as exc_info:
+        KServeV2HttpPredictionProvider.connect(
+            _provider_spec(), _provider_transport(), timeout_seconds=2.0
+        )
+
+    # The owned client must be closed on the contract-error path, and the
+    # failure must identify the fallback path for observability.
+    assert closes == 1
+    assert exc_info.value.metadata_source == "request_fallback"
+
+
+def test_parse_metadata_allow_empty_tolerates_an_empty_version_list() -> None:
+    """Let the fallback use an empty-version advertisement for a default model."""
+    payload = {"name": "model", "versions": [], "inputs": [], "outputs": []}
+
+    assert parse_metadata(payload, "model", "v1", allow_empty=True) is None
+    with pytest.raises(ProviderInvalidRequestError):
+        parse_metadata(payload, "model", "v1")
+
+
+def test_fallback_decode_tolerates_a_missing_model_name() -> None:
+    """Accept a fallback response that omits model_name but keep a mismatch fatal."""
+    metadata = _metadata(input_shape=(-1, 1), output_shape=(-1,))
+    payload = {
+        "outputs": [{"datatype": "FP32", "shape": [1], "data": [1.0]}],
+    }
+    result = decode_response(
+        _Response(payload), metadata, "model", None, 1, fallback_output=True
+    )
+    assert result.shape == (1, 1)
+
+    payload["model_name"] = "other"
+    with pytest.raises(ProviderInvalidResponseError):
+        decode_response(
+            _Response(payload), metadata, "model", None, 1, fallback_output=True
+        )
+
+
+def test_fallback_decode_tolerates_empty_response_identity_fields() -> None:
+    """Treat an empty model name or version as unset in fallback mode."""
+    metadata = _metadata(input_shape=(-1, 1), output_shape=(-1,))
+    payload = {
+        "model_name": "",
+        "model_version": "",
+        "outputs": [{"datatype": "FP32", "shape": [1], "data": [1.0]}],
+    }
+
+    result = decode_response(
+        _Response(payload), metadata, "model", "v1", 1, fallback_output=True
+    )
+    assert result.shape == (1, 1)
+
+    payload["model_version"] = "v2"
+    with pytest.raises(ProviderInvalidResponseError):
+        decode_response(
+            _Response(payload), metadata, "model", "v1", 1, fallback_output=True
+        )
+
+
+def test_fallback_batch_size_uses_the_input_width_as_a_response_estimate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Budget fallback responses from the known input width and widest element."""
+    monkeypatch.setattr(codec, "_MAX_RESPONSE_BYTES", 100)
+    metadata = _metadata(input_shape=(-1, 2), output_shape=(-1,))
+
+    assert codec.max_rows_per_request(metadata, fallback_output=True) == 2
+
+
+def test_fallback_batch_size_is_capped_at_1024_rows() -> None:
+    """Bound a fallback batch even when the input width estimate allows more."""
+    metadata = PredictionMetadata("features", "predict", "FP64", "FP64", (-1, 2), (-1,))
+
+    assert codec.max_rows_per_request(metadata, fallback_output=True) == 1024
+
+
+def test_fallback_does_not_engage_for_partial_declared_metadata() -> None:
+    """A declared tensor list on either side keeps the declared-contract errors."""
+    payload_inputs = {
+        "name": "model",
+        "versions": ["v1"],
+        "inputs": [{"name": "features", "datatype": "FP32", "shape": [-1, 2]}],
+        "outputs": [],
+    }
+    with pytest.raises(ProviderUnsupportedModelError):
+        parse_metadata(payload_inputs, "model", allow_empty=True)
+
+    payload_outputs = {
+        "name": "model",
+        "versions": ["v1"],
+        "inputs": [],
+        "outputs": [{"name": "prediction", "datatype": "FP32", "shape": [-1, 1]}],
+    }
+    with pytest.raises(ProviderUnsupportedModelError):
+        parse_metadata(payload_outputs, "model", allow_empty=True)
+
+
+@pytest.mark.parametrize("key", ["inputs", "outputs"])
+def test_null_tensor_lists_are_invalid_response(key: str) -> None:
+    """Null tensor lists stay an invalid response, never the fallback."""
+    payload = {
+        "name": "model",
+        "versions": ["v1"],
+        "inputs": [],
+        "outputs": [],
+        key: None,
+    }
+
+    with pytest.raises(ProviderInvalidResponseError):
+        parse_metadata(payload, "model", allow_empty=True)
+
+
+def test_absent_tensor_keys_engage_the_fallback() -> None:
+    """Absent inputs/outputs keys are treated the same as empty lists."""
+    payload = {"name": "model", "versions": ["v1"]}
+
+    assert parse_metadata(payload, "model", allow_empty=True) is None
+
+
+def test_declared_model_with_empty_versions_rejects_a_requested_version() -> None:
+    """A declared contract keeps the strict requested-version check."""
+    payload = {
+        "name": "model",
+        "versions": [],
+        "inputs": [{"name": "features", "datatype": "FP32", "shape": [-1, 2]}],
+        "outputs": [{"name": "prediction", "datatype": "FP32", "shape": [-1, 1]}],
+    }
+
+    with pytest.raises(ProviderInvalidRequestError):
+        parse_metadata(payload, "model", "v1", allow_empty=True)
+
+
 def test_nat64_embedded_restricted_ipv4_is_rejected() -> None:
     """NAT64 addresses must be checked against their embedded IPv4 endpoint."""
     assert transport_config_module._is_restricted_address("64:ff9b::a9fe:a9fe")
     assert transport_config_module._is_restricted_address("64:ff9b::7f00:1")
     assert not transport_config_module._is_restricted_address("64:ff9b::808:808")
-
-
-def test_dns_nat64_answer_is_rejected_by_policy(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A DNS answer embedding metadata IPv4 must not be pinnable."""
-
-    def fake_resolve(_host: str, _port: int, _timeout: object) -> list[object]:
-        return [(10, 1, 6, "", ("64:ff9b::a9fe:a9fe", 80, 0, 0))]
-
-    monkeypatch.setattr(transport_config_module, "_resolve_hostname", fake_resolve)
-    with pytest.raises(ProviderInvalidRequestError):
-        transport_config_module.resolve_outbound_addresses("http://model.example")
 
 
 def test_custom_headers_are_sensitive_by_default() -> None:
@@ -3204,6 +3504,46 @@ def test_explicit_non_sensitive_headers_can_opt_out() -> None:
         )
 
 
+def test_predict_rejects_zero_rows_with_wrong_width_or_dtype(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Empty batches must still match the negotiated input contract."""
+
+    class Client:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def get(self, _url: str, **_kwargs: object) -> _ProviderResponse:
+            return _ProviderResponse(
+                _metadata_payload(
+                    inputs=[{"name": "features", "datatype": "FP64", "shape": [-1, 3]}],
+                    outputs=[
+                        {"name": "prediction", "datatype": "FP64", "shape": [-1, 1]}
+                    ],
+                )
+            )
+
+        def post(self, _url: str, **_kwargs: object) -> _ProviderResponse:
+            msg = "zero-row prediction must not post"
+            raise AssertionError(msg)
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(provider_module, "_load_http_client", lambda: Client)
+    provider = KServeV2HttpPredictionProvider.connect(
+        _provider_spec(), _provider_transport(), timeout_seconds=2.0
+    )
+    try:
+        with pytest.raises(ProviderInvalidRequestError):
+            provider.predict(np.empty((0, 2), dtype=np.float64))
+        with pytest.raises(ProviderInvalidRequestError):
+            provider.predict(np.empty((0, 3), dtype=bool))
+        assert provider.predict(np.empty((0, 3), dtype=np.float64)).shape == (0, 1)
+    finally:
+        provider.close()
+
+
 def test_malformed_unicode_model_name_is_a_typed_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3221,3 +3561,44 @@ def test_huge_timeout_is_a_typed_configuration_error() -> None:
     """A timeout too large for float conversion must not leak OverflowError."""
     with pytest.raises(ProviderConfigurationError):
         provider_module._validate_connect_timeout(10**1000)
+
+
+def test_fallback_decode_rejects_renamed_sole_output() -> None:
+    """A sole fallback output may be unnamed, but not a different tensor."""
+    metadata = _metadata(input_shape=(-1, 2), output_shape=(-1,))
+    payload = _output_payload(shape=[1, 1], data=[1.0], name="other")
+
+    with pytest.raises(ProviderInvalidResponseError):
+        decode_response(
+            _Response(payload), metadata, "model", None, 1, fallback_output=True
+        )
+
+
+def test_fallback_width_is_pinned_per_execution() -> None:
+    """A fallback response width may not change between batches."""
+    metadata = _metadata(input_shape=(-1, 2), output_shape=(-1,))
+    provider = KServeV2HttpPredictionProvider(
+        object(),
+        metadata,
+        _provider_spec(),
+        "http://model.example",
+        1024,
+        1.0,
+        fallback_output=True,
+    )
+    provider._track_fallback_width(np.zeros((1, 2)))
+    with pytest.raises(ProviderInvalidResponseError):
+        provider._track_fallback_width(np.zeros((1, 3)))
+
+
+def test_dns_nat64_answer_is_rejected_by_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A DNS answer embedding metadata IPv4 must not be pinnable."""
+
+    def fake_resolve(_host: str, _port: int, _timeout: object) -> list[object]:
+        return [(10, 1, 6, "", ("64:ff9b::a9fe:a9fe", 80, 0, 0))]
+
+    monkeypatch.setattr(transport_config_module, "_resolve_hostname", fake_resolve)
+    with pytest.raises(ProviderInvalidRequestError):
+        transport_config_module.resolve_outbound_addresses("http://model.example")

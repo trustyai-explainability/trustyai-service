@@ -219,6 +219,7 @@ class _SHAPWorkerResult:
     feature_names: tuple[str, ...]
     provider_latency: float | None
     inference_batch_count: int | None
+    metadata_source: str | None = None
 
 
 def _raw_prediction_callable(
@@ -402,6 +403,7 @@ def _worker(
                 input_name=model.input_name,
                 output_name=model.output_name,
                 task=model.task,
+                input_datatype=model.input_datatype,
             ),
             data,
             deadline,
@@ -448,7 +450,7 @@ def _worker(
             _remaining(deadline)
         capture = observability or LocalExplanationObservability()
         capture.capture(execution)
-        provider_latency, inference_batch_count = capture.snapshot()
+        provider_latency, inference_batch_count, metadata_source = capture.snapshot()
         return _SHAPWorkerResult(
             result=result,
             lower_bounds=lower_bounds,
@@ -459,6 +461,7 @@ def _worker(
             feature_names=tuple(data.feature_names),
             provider_latency=provider_latency,
             inference_batch_count=inference_batch_count,
+            metadata_source=metadata_source,
         )
     finally:
         if execution is not None:
@@ -566,11 +569,16 @@ async def local_shap_explanation(
             "model_version": model.model_version,
             "prediction_id": request.predictionId,
             "task": model.task.value,
-            "output_name": worker_result.output_name,
+            "output_name": (
+                None
+                if worker_result.metadata_source == "request_fallback"
+                else worker_result.output_name
+            ),
             "class_index": worker_result.class_index,
             "latency_seconds": time.monotonic() - started,
             "provider_latency": worker_result.provider_latency,
             "inference_batch_count": worker_result.inference_batch_count,
+            "metadata_source": worker_result.metadata_source,
             "final_status": HTTPStatus.OK,
             "error_code": None,
         },

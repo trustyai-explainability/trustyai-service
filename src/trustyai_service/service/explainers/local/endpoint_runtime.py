@@ -117,7 +117,7 @@ def log_failure(  # noqa: PLR0913
 ) -> None:
     """Write safe structured failure fields without exception or payload details."""
     observability.capture(error)
-    provider_latency, inference_batch_count = observability.snapshot()
+    provider_latency, inference_batch_count, metadata_source = observability.snapshot()
     mapped = map_error(error)
     fields: dict[str, Any] = {
         "explainer": explainer,
@@ -130,6 +130,7 @@ def log_failure(  # noqa: PLR0913
         "latency_seconds": time.monotonic() - started,
         "provider_latency": provider_latency,
         "inference_batch_count": inference_batch_count,
+        "metadata_source": metadata_source,
     }
     if extra:
         fields.update(extra)
