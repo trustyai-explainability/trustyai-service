@@ -450,7 +450,7 @@ def _worker(
             _remaining(deadline)
         capture = observability or LocalExplanationObservability()
         capture.capture(execution)
-        provider_latency, inference_batch_count = capture.snapshot()
+        provider_latency, inference_batch_count, metadata_source = capture.snapshot()
         return _SHAPWorkerResult(
             result=result,
             lower_bounds=lower_bounds,
@@ -461,7 +461,7 @@ def _worker(
             feature_names=tuple(data.feature_names),
             provider_latency=provider_latency,
             inference_batch_count=inference_batch_count,
-            metadata_source=getattr(execution, "metadata_source", None),
+            metadata_source=metadata_source,
         )
     finally:
         if execution is not None:
@@ -569,7 +569,11 @@ async def local_shap_explanation(
             "model_version": model.model_version,
             "prediction_id": request.predictionId,
             "task": model.task.value,
-            "output_name": worker_result.output_name,
+            "output_name": (
+                None
+                if worker_result.metadata_source == "request_fallback"
+                else worker_result.output_name
+            ),
             "class_index": worker_result.class_index,
             "latency_seconds": time.monotonic() - started,
             "provider_latency": worker_result.provider_latency,

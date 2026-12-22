@@ -675,9 +675,18 @@ def _decode_output_tensor(
 def _select_fallback_output(
     outputs: list[Mapping[str, object]], requested_name: str
 ) -> Mapping[str, object]:
-    """Select the sole output, or the named output when the model returns many."""
+    """Select the sole output, or the named output when the model returns many.
+
+    A sole output may omit its name, but a present name must match the requested
+    contract so a renamed tensor cannot be consumed silently.
+    """
     if len(outputs) == 1:
-        return outputs[0]
+        selected = outputs[0]
+        if "name" in selected:
+            name = selected["name"]
+            if not isinstance(name, str) or (name and name != requested_name):
+                _invalid_response("fallback output name does not match the request")
+        return selected
     selected = [output for output in outputs if output.get("name") == requested_name]
     if len(selected) != 1:
         _invalid_response("selected output is missing or duplicated")
