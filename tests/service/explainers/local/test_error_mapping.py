@@ -133,7 +133,7 @@ def test_typed_errors_use_allowlisted_messages(
     "message",
     [
         "LIME request exceeds the memory budget; reduce num_samples or n_training_rows",
-        "SHAP request exceeds the memory budget; reduce n_samples or n_training_rows",
+        "SHAP request exceeds the memory budget; reduce n_samples, n_training_rows, or feature width",
     ],
 )
 def test_request_limit_errors_expose_their_safe_actionable_detail(

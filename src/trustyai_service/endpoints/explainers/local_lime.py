@@ -11,7 +11,7 @@ from http import HTTPStatus
 
 import numpy as np
 from fastapi import APIRouter
-from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt
 
 from trustyai_service.core.explainers.local.lime import (
     _LIME_AVAILABLE,
@@ -35,18 +35,13 @@ from trustyai_service.service.explainers.local.endpoint_runtime import (
     CLASS_INDEX_INVALID_DETAIL,
     CLASS_INDEX_TASK_DETAIL,
     WIDER_CLASS_DETAIL,
-    find_constant_columns,
     load_explanation_data,
     log_failure,
     map_algorithm_error,
-    provider_observability,
     raise_http_error,
 )
 from trustyai_service.service.explainers.local.endpoint_runtime import (
     remaining_before_deadline as _remaining,
-)
-from trustyai_service.service.explainers.local.error_mapping import (
-    LocalDataError,
 )
 from trustyai_service.service.explainers.local.execution import (
     LocalExecutionSpec,
@@ -73,12 +68,12 @@ class LimeExplainerConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    num_samples: int = Field(default=5000, ge=2, le=100_000)
-    n_training_rows: int = Field(default=10_000, ge=1, le=100_000)
-    kernel_width: FiniteFloat = Field(default=0.75, gt=0)
-    num_features: int = Field(default=10, ge=1, le=1000)
-    timeout: float = Field(default=300, gt=0, le=3600)
-    confidence: FiniteFloat | None = Field(default=None, gt=0, le=1)
+    num_samples: StrictInt = Field(default=5000, ge=2, le=100_000)
+    n_training_rows: StrictInt = Field(default=10_000, ge=1, le=100_000)
+    kernel_width: StrictFloat | None = Field(default=None, gt=0, allow_inf_nan=False)
+    num_features: StrictInt = Field(default=10, ge=1, le=1000)
+    timeout: StrictFloat = Field(default=300, gt=0, le=3600)
+    confidence: StrictFloat | None = Field(default=None, gt=0, le=1)
     n_bootstrap: StrictInt = Field(default=10, ge=1, le=50)
     seed: StrictInt | None = Field(default=None, ge=0, le=2**32 - 1)
     class_index: StrictInt | None = Field(default=None, ge=0)
@@ -128,7 +123,7 @@ class LIMEExplanationResponse(BaseModel):
     intercept: float
     task: TaskType
     output_name: str | None = None
-    prediction_output: float | list[float] | None = None
+    prediction_output: float | list[float]
     class_index: int | None = None
 
 
@@ -159,6 +154,8 @@ def _prediction_output(
 
 def _output_width(execution: PredictionExecution) -> int | None:
     """Return the negotiated flat output width, or None when unknowable."""
+    if getattr(execution, "metadata_source", None) == "request_fallback":
+        return None
     metadata = getattr(execution, "metadata", None)
     shape = tuple(getattr(metadata, "output_shape", None) or ())
     if not shape:
@@ -240,6 +237,17 @@ def _worker(
         predict_fn = _deadline_guarded_predict(execution.predict_fn, deadline)
         instance_prediction = predict_fn(data.instance.reshape(1, -1))
         _remaining(deadline)
+        prediction_width = (
+            int(np.asarray(instance_prediction).reshape(1, -1).shape[1])
+            if model.task is TaskType.CLASSIFICATION
+            else 1
+        )
+        _validate_allocation_budget(
+            data.instance.astype(float),
+            config.num_samples,
+            prediction_width=prediction_width,
+            background_rows=int(data.background.shape[0]),
+        )
         selected_class = _select_class_index(
             instance_prediction,
             model.task,
@@ -283,7 +291,9 @@ def _worker(
             _remaining(deadline)
         prediction_output = _prediction_output(instance_prediction, model.task)
         _remaining(deadline)
-        provider_latency, inference_batch_count = provider_observability(execution)
+        capture = observability or LocalExplanationObservability()
+        capture.capture(execution)
+        provider_latency, inference_batch_count, metadata_source = capture.snapshot()
         return _LIMEWorkerResult(
             result=explanation,
             lower_bounds=lower_bounds,
@@ -293,7 +303,7 @@ def _worker(
             output_name=execution.resolved_output_name,
             provider_latency=provider_latency,
             inference_batch_count=inference_batch_count,
-            metadata_source=getattr(execution, "metadata_source", None),
+            metadata_source=metadata_source,
         )
     finally:
         if execution is not None:
@@ -315,20 +325,12 @@ def _validate_lime_background(
     data: LocalExplanationData,
     config: LimeExplainerConfig,
 ) -> None:
-    """Reject numerical dead-ends before any provider or worker traffic."""
-    constant = find_constant_columns(data.background, data.feature_names)
-    if constant:
-        logger.warning(
-            "local_explanation_rejected_constant_background_columns",
-            extra={
-                "explainer": "LIME",
-                "constant_columns": constant[:20],
-                "constant_column_count": len(constant),
-            },
-        )
-        msg = "Stored background contains constant columns: " + ", ".join(constant[:20])
-        raise LocalDataError(msg)
-    _validate_allocation_budget(data.instance.astype(float), config.num_samples)
+    """Reject an over-budget neighborhood before any provider traffic."""
+    _validate_allocation_budget(
+        data.instance.astype(float),
+        config.num_samples,
+        background_rows=int(data.background.shape[0]),
+    )
 
 
 @router.post(routes.EXPLAINER_LOCAL_LIME)

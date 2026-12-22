@@ -58,15 +58,23 @@ def _contains_credential_bearing_url(value: object) -> bool:
 def contains_sensitive_validation_error(
     errors: Sequence[Mapping[str, Any]],
 ) -> bool:
-    """Return whether validation errors could expose local model credentials."""
-    return any(
-        _is_sensitive_location(error.get("loc"))
-        or any(
-            _contains_credential_bearing_url(error.get(key))
-            for key in _SENSITIVE_ERROR_KEYS
+    """Return whether validation errors could expose local model credentials.
+
+    Deeply nested JSON can exhaust the interpreter stack while walking error
+    payloads. Fail closed: an uninspectable error is treated as sensitive so the
+    response is sanitized instead of becoming a 500.
+    """
+    try:
+        return any(
+            _is_sensitive_location(error.get("loc"))
+            or any(
+                _contains_credential_bearing_url(error.get(key))
+                for key in _SENSITIVE_ERROR_KEYS
+            )
+            for error in errors
         )
-        for error in errors
-    )
+    except RecursionError:
+        return True
 
 
 def sanitize_validation_errors(
@@ -84,10 +92,13 @@ def sanitize_validation_errors(
             }
             location = safe_error.get("loc")
             if isinstance(location, (list, tuple)):
-                safe_error["loc"] = [
-                    "[redacted]" if _contains_credential_bearing_url(part) else part
-                    for part in location
-                ]
+                try:
+                    safe_error["loc"] = [
+                        "[redacted]" if _contains_credential_bearing_url(part) else part
+                        for part in location
+                    ]
+                except RecursionError:
+                    safe_error["loc"] = ["[redacted]" for _ in location]
             sanitized.append(safe_error)
         else:
             sanitized.append(dict(error))

@@ -30,6 +30,7 @@ from trustyai_service.core.explainers.local.shap import (
     _SHAP_AVAILABLE,
     SHAPAllocationError,
     ShapExplanationResult,
+    SHAPRequestError,
     SHAPUnavailableError,
     _validate_allocation_budget,
     compute_confidence_intervals,
@@ -50,7 +51,6 @@ from trustyai_service.service.explainers.local.endpoint_runtime import (
     load_explanation_data,
     log_failure,
     map_algorithm_error,
-    provider_observability,
     raise_http_error,
 )
 from trustyai_service.service.explainers.local.endpoint_runtime import (
@@ -63,6 +63,7 @@ from trustyai_service.service.explainers.local.execution import (
 )
 from trustyai_service.service.explainers.local.model_provider import (
     ProviderInvalidRequestError,
+    ProviderRequestLimitError,
 )
 from trustyai_service.service.explainers.local.observability import (
     LocalExplanationObservability,
@@ -81,7 +82,8 @@ router = APIRouter()
 _SINGLE_PROBABILITY_DETAIL = "One-column classification requires single_probability=true and class_index null or 1"
 _SINGLE_PROBABILITY_TASK_DETAIL = "single_probability is only valid for classification"
 _SHAP_ALLOCATION_DETAIL = (
-    "SHAP request exceeds the memory budget; reduce n_samples or n_training_rows"
+    "SHAP request exceeds the memory budget; reduce n_samples, n_training_rows, "
+    "or feature width"
 )
 _SUPPORTED_REGULARIZERS = frozenset({"auto", "aic", "bic"})
 _NUM_FEATURES_REGULARIZER = re.compile(
@@ -316,12 +318,6 @@ def _build_selected_callable(
     cached_predict = _cached_instance_callable(raw_predict, instance, raw_instance)
     prediction_output: float | list[float]
     if task is TaskType.CLASSIFICATION:
-        raw_matrix = np.asarray(raw_instance, dtype=float)
-        prediction_output = raw_matrix.reshape(raw_matrix.shape[0], -1)[0].tolist()
-    else:
-        prediction_output = float(np.asarray(raw_instance, dtype=float).reshape(-1)[0])
-
-    if task is TaskType.CLASSIFICATION:
         if not config.single_probability and _raw_width(raw_instance) == 1:
             raise ProviderInvalidRequestError(_SINGLE_PROBABILITY_DETAIL)
         normalized = normalize_predictions(
@@ -330,6 +326,7 @@ def _build_selected_callable(
             1,
             allow_single_probability=config.single_probability,
         )
+        prediction_output = normalized[0].astype(float).tolist()
         selected_class = _select_class_index(
             normalized,
             config.class_index,
@@ -351,6 +348,12 @@ def _build_selected_callable(
 
     if config.class_index is not None:
         raise ProviderInvalidRequestError(CLASS_INDEX_TASK_DETAIL)
+    normalized_regression = normalize_predictions(
+        raw_instance,
+        TaskType.REGRESSION,
+        1,
+    )
+    prediction_output = float(normalized_regression[0])
     selected_predict = selected_scalar_callable(
         cached_predict,
         link=config.link.value,
@@ -363,10 +366,20 @@ def _validate_shap_background(
     data: LocalExplanationData,
     config: SHAPExplainerConfig,
 ) -> None:
-    """Reject oversized coalitions before any provider or worker traffic."""
+    """Reject infeasible or oversized coalitions before provider traffic."""
+    feature_count = int(np.asarray(data.instance).size)
+    if (
+        config.regularizer in _SUPPORTED_REGULARIZERS
+        and feature_count > 2 * config.n_samples
+    ):
+        msg = (
+            "SHAP auto/aic/bic regularizer needs n_samples >= feature_count/2; "
+            "use num_features(n) or a numeric regularizer"
+        )
+        raise SHAPRequestError(msg)
     _validate_allocation_budget(
         len(data.background),
-        int(np.asarray(data.instance).size),
+        feature_count,
         config.n_samples,
     )
 
@@ -435,7 +448,9 @@ def _worker(
                 deadline_check=lambda: _remaining(deadline),
             )
             _remaining(deadline)
-        provider_latency, inference_batch_count = provider_observability(execution)
+        capture = observability or LocalExplanationObservability()
+        capture.capture(execution)
+        provider_latency, inference_batch_count, metadata_source = capture.snapshot()
         return _SHAPWorkerResult(
             result=result,
             lower_bounds=lower_bounds,
@@ -446,7 +461,7 @@ def _worker(
             feature_names=tuple(data.feature_names),
             provider_latency=provider_latency,
             inference_batch_count=inference_batch_count,
-            metadata_source=getattr(execution, "metadata_source", None),
+            metadata_source=metadata_source,
         )
     finally:
         if execution is not None:
@@ -457,6 +472,8 @@ def _worker(
 
 def _map_algorithm_error(error: Exception) -> Exception:
     """Translate bounded core resource failures to the endpoint error contract."""
+    if isinstance(error, SHAPRequestError):
+        return ProviderRequestLimitError(str(error))
     return map_algorithm_error(
         error,
         allocation_error_type=SHAPAllocationError,
@@ -494,14 +511,7 @@ async def local_shap_explanation(
             error=error,
             started=started,
             observability=observability,
-            extra={
-                "output_name": model.output_name,
-                "class_index": (
-                    request.config.explainer.class_index
-                    if request.config.explainer is not None
-                    else None
-                ),
-            },
+            extra={"class_index": config.class_index, "output_name": None},
         )
         raise_http_error(error)
 
@@ -517,14 +527,7 @@ async def local_shap_explanation(
             error=error,
             started=started,
             observability=observability,
-            extra={
-                "output_name": model.output_name,
-                "class_index": (
-                    request.config.explainer.class_index
-                    if request.config.explainer is not None
-                    else None
-                ),
-            },
+            extra={"class_index": config.class_index, "output_name": None},
         )
         raise_http_error(error)
 
@@ -551,14 +554,7 @@ async def local_shap_explanation(
             error=error,
             started=started,
             observability=observability,
-            extra={
-                "output_name": model.output_name,
-                "class_index": (
-                    request.config.explainer.class_index
-                    if request.config.explainer is not None
-                    else None
-                ),
-            },
+            extra={"class_index": config.class_index, "output_name": None},
         )
         raise_http_error(error)
 
@@ -573,7 +569,11 @@ async def local_shap_explanation(
             "model_version": model.model_version,
             "prediction_id": request.predictionId,
             "task": model.task.value,
-            "output_name": worker_result.output_name,
+            "output_name": (
+                None
+                if worker_result.metadata_source == "request_fallback"
+                else worker_result.output_name
+            ),
             "class_index": worker_result.class_index,
             "latency_seconds": time.monotonic() - started,
             "provider_latency": worker_result.provider_latency,

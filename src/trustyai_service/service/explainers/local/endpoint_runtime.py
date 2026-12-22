@@ -15,7 +15,6 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any
 
-import numpy as np
 from fastapi import HTTPException
 
 from trustyai_service.service.data.local_explanation import (
@@ -32,13 +31,10 @@ from trustyai_service.service.explainers.local.model_provider import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Mapping
 
     from trustyai_service.endpoints.explainers.local_models import (
         LocalExplanationModelConfig,
-    )
-    from trustyai_service.service.explainers.local.execution import (
-        PredictionExecution,
     )
     from trustyai_service.service.explainers.local.observability import (
         LocalExplanationObservability,
@@ -46,12 +42,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-MISSING_DATA_DETAIL = "Local explanation data was not found"
 CLASS_INDEX_TASK_DETAIL = "class_index is only valid for classification"
 CLASS_INDEX_INVALID_DETAIL = "class_index is invalid for model output"
 WIDER_CLASS_DETAIL = "class_index is required for wider classification output"
 BINARY_CLASS_COUNT = 2
-_MATRIX_RANK = 2
 
 
 def remaining_before_deadline(deadline: float) -> float:
@@ -84,27 +78,9 @@ async def load_explanation_data(
             timeout=remaining_before_deadline(deadline),
         )
     except TimeoutError as exc:
-        raise ProviderDeadlineError from exc
-
-
-def provider_observability(
-    execution: PredictionExecution,
-) -> tuple[float | None, int | None]:
-    """Read existing provider counters without expanding the provider contract."""
-    provider = execution.provider
-    latency = getattr(provider, "provider_latency", None)
-    provider_latency = (
-        float(latency)
-        if isinstance(latency, (int, float)) and not isinstance(latency, bool)
-        else None
-    )
-    batch_count = getattr(provider, "inference_batch_count", None)
-    inference_batch_count = (
-        int(batch_count)
-        if isinstance(batch_count, int) and not isinstance(batch_count, bool)
-        else None
-    )
-    return provider_latency, inference_batch_count
+        if time.monotonic() >= deadline:
+            raise ProviderDeadlineError from exc
+        raise
 
 
 def raise_http_error(error: Exception) -> None:
@@ -141,6 +117,7 @@ def log_failure(  # noqa: PLR0913
 ) -> None:
     """Write safe structured failure fields without exception or payload details."""
     observability.capture(error)
+    provider_latency, inference_batch_count, metadata_source = observability.snapshot()
     mapped = map_error(error)
     fields: dict[str, Any] = {
         "explainer": explainer,
@@ -151,31 +128,10 @@ def log_failure(  # noqa: PLR0913
         "final_status": mapped.status_code,
         "error_code": mapped.code,
         "latency_seconds": time.monotonic() - started,
-        "provider_latency": observability.provider_latency,
-        "inference_batch_count": observability.inference_batch_count,
-        "metadata_source": observability.metadata_source,
+        "provider_latency": provider_latency,
+        "inference_batch_count": inference_batch_count,
+        "metadata_source": metadata_source,
     }
     if extra:
         fields.update(extra)
     logger.warning("local_explanation_failed", extra=fields)
-
-
-def find_constant_columns(
-    background: np.ndarray,
-    feature_names: Sequence[str] | None = None,
-) -> list[str]:
-    """Return the names of background columns with zero variance.
-
-    A constant background column makes LIME's distance kernel divide by a zero
-    scale, producing all-NaN neighborhoods and non-finite local fits. Callers
-    decide whether to reject the request or scrub the column.
-    """
-    array = np.asarray(background)
-    if array.ndim != _MATRIX_RANK or array.shape[0] == 0:
-        return []
-    flat = np.ptp(array.astype(float), axis=0)
-    constant = np.flatnonzero(flat == 0.0)
-    return [
-        str(feature_names[index]) if feature_names is not None else str(index)
-        for index in constant
-    ]
