@@ -45,8 +45,9 @@ def _index_mode() -> str:
     """Read the explainer read-path mode: ``scan`` or ``index``.
 
     ``scan`` reads storage the pre-index way, ``index`` serves from the
-    index with the scan as an internal fallback. Unknown values fall back
-    to the default with a warning rather than failing the service at import time.
+    index with the scan as an internal fallback. An unset variable uses the
+    product default. A removed (``shadow``) or misspelled value fails safe to
+    ``scan`` rather than silently enabling a mode the operator did not choose.
     """
     env = os.getenv(EXPLAINER_INDEX_ENV)
     if env is None:
@@ -54,13 +55,18 @@ def _index_mode() -> str:
     normalized = env.strip().lower()
     if normalized in EXPLAINER_INDEX_MODES:
         return normalized
-    logger.warning(
-        "Ignoring unrecognized value %r for %s; using %s",
-        env,
-        EXPLAINER_INDEX_ENV,
-        _DEFAULT_INDEX_MODE,
-    )
-    return _DEFAULT_INDEX_MODE
+    if normalized == "shadow":
+        logger.warning(
+            "%s=shadow is no longer supported; using scan",
+            EXPLAINER_INDEX_ENV,
+        )
+    else:
+        logger.warning(
+            "Ignoring unrecognized value %r for %s; using scan",
+            env,
+            EXPLAINER_INDEX_ENV,
+        )
+    return "scan"
 
 
 # Read-path mode is evaluated once at import, like the endpoint flags.
