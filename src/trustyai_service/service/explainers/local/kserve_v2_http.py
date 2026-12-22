@@ -282,7 +282,10 @@ def _encode_path_segment(value: object, label: str) -> str:
         )
     ):
         _invalid_request(f"Invalid {label}")
-    return quote(value, safe="-_.~")
+    try:
+        return quote(value, safe="-_.~")
+    except UnicodeEncodeError:
+        _invalid_request(f"Invalid {label}")
 
 
 def _model_url(base_url: str, spec: KServeModelSpec, *, infer: bool) -> str:
@@ -325,14 +328,15 @@ def _is_httpx2_decoding_error(error: BaseException) -> bool:
 
 def _validate_connect_timeout(value: object) -> float:
     """Validate the provider's default request timeout."""
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(float(value))
-        or float(value) <= 0
-    ):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         _configuration_error("Model timeout must be a positive finite number")
-    return float(value)
+    try:
+        timeout = float(value)
+    except (OverflowError, ValueError):
+        _configuration_error("Model timeout must be a positive finite number")
+    if not math.isfinite(timeout) or timeout <= 0:
+        _configuration_error("Model timeout must be a positive finite number")
+    return timeout
 
 
 def _remaining_timeout(deadline: float) -> float:
@@ -1248,13 +1252,19 @@ def _output_width(shape: tuple[int, ...]) -> int:
     return shape[1]
 
 
-def _empty_predict(metadata: PredictionMetadata, values: np.ndarray) -> np.ndarray:
-    """Return an empty output matrix for a zero-row input, validating dtype."""
-    if values.dtype.kind not in "biuf":
-        _invalid_request("Model inputs must be a finite numeric matrix")
-    # Nothing to send: fixed or dynamic shapes alike return an empty result
-    # without a model call. Do not "validate" an empty batch through
-    # encode_request; fixed rank-one shapes reject row 0.
+def _empty_predict(
+    metadata: PredictionMetadata,
+    values: np.ndarray,
+    *,
+    fallback_output: bool = False,
+    fallback_width: int | None = None,
+) -> np.ndarray:
+    """Return an empty output matrix for a validated zero-row input."""
+    codec.validate_empty_request(metadata, values)
+    if fallback_output:
+        if fallback_width is None:
+            _invalid_request("Fallback output width is unknown for an empty batch")
+        return np.empty((0, fallback_width))
     return np.empty((0, _output_width(metadata.output_shape)))
 
 
@@ -1280,6 +1290,7 @@ class KServeV2HttpPredictionProvider(PredictionProvider):
         self._max_batch_size = max_batch_size
         self._default_timeout = default_timeout
         self._fallback_output = fallback_output
+        self._fallback_output_width: int | None = None
         self._retire_on_inference_failure = _uses_streaming_fallback(client)
         self._closed = False
         self._metadata_latency_seconds = 0.0
@@ -1388,7 +1399,9 @@ class KServeV2HttpPredictionProvider(PredictionProvider):
                         "Model metadata declares no tensors; "
                         "set input_name and output_name"
                     )
-                    raise ProviderRequestContractError(message)  # noqa: TRY301
+                    error = ProviderRequestContractError(message)
+                    error.metadata_source = "request_fallback"
+                    raise error  # noqa: TRY301
                 metadata = fallback_metadata
             provider = cls(
                 client,
@@ -1419,6 +1432,17 @@ class KServeV2HttpPredictionProvider(PredictionProvider):
                 self._metadata, fallback_output=self._fallback_output
             ),
         )
+
+    def _track_fallback_width(self, output: np.ndarray) -> None:
+        """Pin the first fallback response width for this execution."""
+        if not self._fallback_output:
+            return
+        width = int(output.shape[1])
+        if self._fallback_output_width is None:
+            self._fallback_output_width = width
+        elif width != self._fallback_output_width:
+            message = "Fallback output width changed between batches"
+            raise ProviderInvalidResponseError(message)
 
     def _post_inference(
         self, body: Mapping[str, object], deadline: float
@@ -1477,7 +1501,12 @@ class KServeV2HttpPredictionProvider(PredictionProvider):
         deadline = time.monotonic() + effective_timeout
 
         if values.shape[0] == 0:
-            return _empty_predict(self._metadata, values)
+            return _empty_predict(
+                self._metadata,
+                values,
+                fallback_output=self._fallback_output,
+                fallback_width=self._fallback_output_width,
+            )
 
         batch_size = self._batch_size()
         outputs: list[np.ndarray] = []
@@ -1498,6 +1527,7 @@ class KServeV2HttpPredictionProvider(PredictionProvider):
                     len(chunk),
                     fallback_output=self._fallback_output,
                 )
+                self._track_fallback_width(output)
                 _remaining_timeout(deadline)
             except ProviderError:
                 # A fallback streamed response may have no bounded response

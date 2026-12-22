@@ -939,6 +939,7 @@ def _provider_transport(
             frozenset({"model.example"}) if allowed_hosts is None else allowed_hosts
         ),
         max_batch_size=max_batch_size,
+        headers_are_sensitive=False,
     )
 
 
@@ -982,10 +983,10 @@ def test_predict_rejects_longdouble_integer_overflow_before_post(
         provider.close()
 
 
-def test_predict_returns_empty_output_for_zero_rows_on_fixed_shape(
+def test_predict_rejects_zero_rows_for_fixed_shape(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Return an empty matrix instead of raising for fixed rank-one inputs."""
+    """Reject an empty batch that cannot satisfy a fixed tensor shape."""
     posts: list[object] = []
 
     class Client:
@@ -1013,8 +1014,8 @@ def test_predict_returns_empty_output_for_zero_rows_on_fixed_shape(
     )
 
     try:
-        output = provider.predict(np.empty((0, 3), dtype=np.float64))
-        assert output.shape == (0, 1)
+        with pytest.raises(ProviderInvalidRequestError):
+            provider.predict(np.empty((0, 3), dtype=np.float64))
         assert posts == []
     finally:
         provider.close()
@@ -3331,13 +3332,15 @@ def test_connect_reports_missing_names_for_empty_metadata(
 
     monkeypatch.setattr(provider_module, "_load_http_client", lambda: Client)
 
-    with pytest.raises(ProviderRequestContractError, match="input_name"):
+    with pytest.raises(ProviderRequestContractError, match="input_name") as exc_info:
         KServeV2HttpPredictionProvider.connect(
             _provider_spec(), _provider_transport(), timeout_seconds=2.0
         )
 
-    # The owned client must be closed on the contract-error path.
+    # The owned client must be closed on the contract-error path, and the
+    # failure must identify the fallback path for observability.
     assert closes == 1
+    assert exc_info.value.metadata_source == "request_fallback"
 
 
 def test_parse_metadata_allow_empty_tolerates_an_empty_version_list() -> None:
@@ -3459,3 +3462,143 @@ def test_declared_model_with_empty_versions_rejects_a_requested_version() -> Non
 
     with pytest.raises(ProviderInvalidRequestError):
         parse_metadata(payload, "model", "v1", allow_empty=True)
+
+
+def test_nat64_embedded_restricted_ipv4_is_rejected() -> None:
+    """NAT64 addresses must be checked against their embedded IPv4 endpoint."""
+    assert transport_config_module._is_restricted_address("64:ff9b::a9fe:a9fe")
+    assert transport_config_module._is_restricted_address("64:ff9b::7f00:1")
+    assert not transport_config_module._is_restricted_address("64:ff9b::808:808")
+
+
+def test_custom_headers_are_sensitive_by_default() -> None:
+    """Arbitrary header names must not bypass the TLS credential gate."""
+    for header in ("X-Auth-Token", "Api-Key", "Authentication"):
+        with pytest.raises(ProviderConfigurationError):
+            HttpTransportConfig(
+                headers={header: "secret"},
+                verify=False,
+                allowed_hosts=frozenset({"model.example"}),
+            )
+        config = HttpTransportConfig(
+            headers={header: "secret"},
+            allowed_hosts=frozenset({"model.example"}),
+        )
+        assert config.has_sensitive_credentials
+
+
+def test_explicit_non_sensitive_headers_can_opt_out() -> None:
+    """A deployment can mark known non-credential headers as non-sensitive."""
+    config = HttpTransportConfig(
+        headers={"X-Deployment": "yes"},
+        verify=False,
+        headers_are_sensitive=False,
+    )
+    assert not config.has_sensitive_credentials
+
+    with pytest.raises(ProviderConfigurationError):
+        HttpTransportConfig(
+            headers={"Authorization": "Bearer secret"},
+            verify=False,
+            headers_are_sensitive=False,
+        )
+
+
+def test_predict_rejects_zero_rows_with_wrong_width_or_dtype(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Empty batches must still match the negotiated input contract."""
+
+    class Client:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def get(self, _url: str, **_kwargs: object) -> _ProviderResponse:
+            return _ProviderResponse(
+                _metadata_payload(
+                    inputs=[{"name": "features", "datatype": "FP64", "shape": [-1, 3]}],
+                    outputs=[
+                        {"name": "prediction", "datatype": "FP64", "shape": [-1, 1]}
+                    ],
+                )
+            )
+
+        def post(self, _url: str, **_kwargs: object) -> _ProviderResponse:
+            msg = "zero-row prediction must not post"
+            raise AssertionError(msg)
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(provider_module, "_load_http_client", lambda: Client)
+    provider = KServeV2HttpPredictionProvider.connect(
+        _provider_spec(), _provider_transport(), timeout_seconds=2.0
+    )
+    try:
+        with pytest.raises(ProviderInvalidRequestError):
+            provider.predict(np.empty((0, 2), dtype=np.float64))
+        with pytest.raises(ProviderInvalidRequestError):
+            provider.predict(np.empty((0, 3), dtype=bool))
+        assert provider.predict(np.empty((0, 3), dtype=np.float64)).shape == (0, 1)
+    finally:
+        provider.close()
+
+
+def test_malformed_unicode_model_name_is_a_typed_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lone surrogate must not escape as UnicodeEncodeError."""
+    monkeypatch.setattr(provider_module, "_load_http_client", lambda: object)
+    with pytest.raises(ProviderInvalidRequestError):
+        KServeV2HttpPredictionProvider.connect(
+            _provider_spec(model_name="\ud800"),
+            _provider_transport(),
+            timeout_seconds=2.0,
+        )
+
+
+def test_huge_timeout_is_a_typed_configuration_error() -> None:
+    """A timeout too large for float conversion must not leak OverflowError."""
+    with pytest.raises(ProviderConfigurationError):
+        provider_module._validate_connect_timeout(10**1000)
+
+
+def test_fallback_decode_rejects_renamed_sole_output() -> None:
+    """A sole fallback output may be unnamed, but not a different tensor."""
+    metadata = _metadata(input_shape=(-1, 2), output_shape=(-1,))
+    payload = _output_payload(shape=[1, 1], data=[1.0], name="other")
+
+    with pytest.raises(ProviderInvalidResponseError):
+        decode_response(
+            _Response(payload), metadata, "model", None, 1, fallback_output=True
+        )
+
+
+def test_fallback_width_is_pinned_per_execution() -> None:
+    """A fallback response width may not change between batches."""
+    metadata = _metadata(input_shape=(-1, 2), output_shape=(-1,))
+    provider = KServeV2HttpPredictionProvider(
+        object(),
+        metadata,
+        _provider_spec(),
+        "http://model.example",
+        1024,
+        1.0,
+        fallback_output=True,
+    )
+    provider._track_fallback_width(np.zeros((1, 2)))
+    with pytest.raises(ProviderInvalidResponseError):
+        provider._track_fallback_width(np.zeros((1, 3)))
+
+
+def test_dns_nat64_answer_is_rejected_by_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A DNS answer embedding metadata IPv4 must not be pinnable."""
+
+    def fake_resolve(_host: str, _port: int, _timeout: object) -> list[object]:
+        return [(10, 1, 6, "", ("64:ff9b::a9fe:a9fe", 80, 0, 0))]
+
+    monkeypatch.setattr(transport_config_module, "_resolve_hostname", fake_resolve)
+    with pytest.raises(ProviderInvalidRequestError):
+        transport_config_module.resolve_outbound_addresses("http://model.example")

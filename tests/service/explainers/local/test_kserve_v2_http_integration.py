@@ -800,6 +800,7 @@ def test_provider_calls_real_loopback_kserve_v2_metadata_and_infer() -> None:
                 headers={"X-Deployment": "loopback"},
                 allowed_hosts=frozenset({f"127.0.0.1:{server.server_port}"}),
                 max_batch_size=2,
+                headers_are_sensitive=False,
             ),
             timeout_seconds=5.0,
         )

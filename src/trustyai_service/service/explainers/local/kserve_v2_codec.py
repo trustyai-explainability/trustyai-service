@@ -18,7 +18,6 @@ from .model_provider import (
     ProviderUnsupportedModelError,
 )
 
-_NUMERIC_DATATYPES = NUMERIC_TENSOR_DATATYPES
 _MAX_REQUEST_ELEMENTS = 10_000_000
 _MAX_RESPONSE_ELEMENTS = 10_000_000
 _MAX_RESPONSE_BYTES = 64 * 1024 * 1024
@@ -107,7 +106,7 @@ def _validate_metadata_shape(shape: tuple[int, ...], *, max_elements: int) -> No
 
 def _validate_numeric_datatype(datatype: object, *, direction: _Direction) -> None:
     """Require a supported numeric datatype on direct codec calls as well."""
-    if isinstance(datatype, str) and datatype in _NUMERIC_DATATYPES:
+    if isinstance(datatype, str) and datatype in NUMERIC_TENSOR_DATATYPES:
         return
     message = "Only numeric tensors are supported"
     if direction == "request":
@@ -212,9 +211,9 @@ def parse_metadata(  # noqa: PLR0913
     output_datatype = output_tensor.get("datatype")
     if (
         not isinstance(input_datatype, str)
-        or input_datatype not in _NUMERIC_DATATYPES
+        or input_datatype not in NUMERIC_TENSOR_DATATYPES
         or not isinstance(output_datatype, str)
-        or output_datatype not in _NUMERIC_DATATYPES
+        or output_datatype not in NUMERIC_TENSOR_DATATYPES
     ):
         _unsupported_model("Only numeric tensors are supported")
 
@@ -513,6 +512,26 @@ def encode_request(
     return body
 
 
+def validate_empty_request(
+    metadata: PredictionMetadata,
+    inputs: np.ndarray,
+) -> None:
+    """Validate a zero-row input against the negotiated tensor contract."""
+    _validate_numeric_datatype(metadata.input_datatype, direction="request")
+    _validate_metadata_shape(metadata.input_shape, max_elements=_MAX_REQUEST_ELEMENTS)
+    values = _numeric_matrix(inputs, metadata.input_datatype, direction="request")
+    if values.ndim != _MATRIX_RANK or values.shape[0] != 0:
+        _invalid_request("Model inputs must be a finite numeric matrix")
+    if values.dtype.kind == "b" and metadata.input_datatype != "BOOL":
+        _reject_boolean_values(direction="request")
+    row_shape = _input_row_shape(metadata.input_shape)
+    expected_width = 1 if not row_shape else row_shape[0]
+    if values.shape[1] != expected_width:
+        _invalid_request("Input feature width does not match model metadata")
+    if requires_single_row(metadata.input_shape):
+        _invalid_request("Fixed model tensor shape requires one input row")
+
+
 def _validate_status(response: BoundedResponse) -> None:
     """Map HTTP status failures at the provider boundary."""
     status_code = getattr(response, "status_code", None)
@@ -655,9 +674,18 @@ def _decode_output_tensor(
 def _select_fallback_output(
     outputs: list[Mapping[str, object]], requested_name: str
 ) -> Mapping[str, object]:
-    """Select the sole output, or the named output when the model returns many."""
+    """Select the sole output, or the named output when the model returns many.
+
+    A sole output may omit its name, but a present name must match the requested
+    contract so a renamed tensor cannot be consumed silently.
+    """
     if len(outputs) == 1:
-        return outputs[0]
+        selected = outputs[0]
+        if "name" in selected:
+            name = selected["name"]
+            if not isinstance(name, str) or (name and name != requested_name):
+                _invalid_response("fallback output name does not match the request")
+        return selected
     selected = [output for output in outputs if output.get("name") == requested_name]
     if len(selected) != 1:
         _invalid_response("selected output is missing or duplicated")
@@ -782,9 +810,3 @@ def decode_response(  # noqa: C901, PLR0913
         json.JSONDecodeError,
     ) as exc:
         raise ProviderInvalidResponseError from exc
-
-
-# Descriptive aliases keep the codec boundary easy to discover for the provider.
-metadata_from_payload = parse_metadata
-encode_inference_request = encode_request
-decode_inference_response = decode_response
