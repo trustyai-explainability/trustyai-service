@@ -1,9 +1,9 @@
 """Run blocking local-explainer work with bounded admission instead of a hard cap.
 
-The regression gate showed two problems with the previous fixed four-slot
-semaphore: throughput did not improve with concurrency (1.0x at four workers) and
-every request beyond the fourth was rejected with ``503`` on arrival. This module
-replaces it with:
+Benchmarks of the old design showed two problems with the previous fixed
+four-slot semaphore: throughput did not improve with concurrency (1.0x at four
+workers) and every request beyond the fourth was rejected with ``503`` on
+arrival. This module replaces it with:
 
 * capacity derived from the host CPU by default (``min(32, 4 x cpu)`` via
   ``os.sched_getaffinity``; cgroup CPU quota is not consulted), overridable
