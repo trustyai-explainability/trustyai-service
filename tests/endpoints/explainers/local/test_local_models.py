@@ -527,3 +527,54 @@ for path in (
     )
 
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://model.example/a/../b",
+        "https://model.example/%2e%2e",
+        "https://model.example/a\nb",
+        "https://model.example/a\tb",
+        "https://model.example/a\\b",
+    ],
+)
+def test_base_url_rejects_raw_unsafe_components(base_url: str) -> None:
+    """Raw dot segments, encoded variants, controls, and backslashes fail closed."""
+    models = importlib.import_module(
+        "trustyai_service.endpoints.explainers.local_models"
+    )
+    with pytest.raises(ValidationError):
+        models.LocalExplanationModelConfig(
+            base_url=base_url,
+            model_name="credit-model",
+            task=TaskType.REGRESSION,
+        )
+
+
+def test_deeply_nested_validation_errors_fail_closed() -> None:
+    """A deep error payload must not turn the sanitized 422 into a 500."""
+    validation = importlib.import_module(
+        "trustyai_service.endpoints.explainers.local_validation"
+    )
+    deep: list[object] = []
+    current = deep
+    for _ in range(2000):
+        child: list[object] = []
+        current.append(child)
+        current = child
+    errors = [
+        {
+            "loc": ("body", "goals", "x"),
+            "input": deep,
+            "ctx": {"error": deep},
+            "msg": "invalid",
+            "type": "value_error",
+        }
+    ]
+
+    sanitized = validation.sanitize_validation_errors(errors)
+
+    assert len(sanitized) == 1
+    assert "input" not in sanitized[0]
+    assert "ctx" not in sanitized[0]

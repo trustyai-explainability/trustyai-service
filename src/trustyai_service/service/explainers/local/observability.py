@@ -3,29 +3,49 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, field
 from numbers import Real
 
 
 @dataclass
 class LocalExplanationObservability:
-    """Provider counters that are safe to copy into structured log records."""
+    """Provider counters that are safe to copy into structured log records.
+
+    The endpoint and a detached worker may capture concurrently after a
+    timeout, so writes and snapshots are serialized.
+    """
 
     provider_latency: float | None = None
     inference_batch_count: int | None = None
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def capture(self, value: object) -> None:
         """Capture numeric provider counters without retaining exception details."""
         provider = getattr(value, "provider", None)
         source = provider if provider is not None else value
         latency = getattr(source, "provider_latency", None)
-        if (
-            isinstance(latency, Real)
+        batch_count = getattr(source, "inference_batch_count", None)
+
+        captured_latency = (
+            float(latency)
+            if isinstance(latency, Real)
             and not isinstance(latency, bool)
             and math.isfinite(float(latency))
-        ):
-            self.provider_latency = float(latency)
+            else None
+        )
+        captured_batch = (
+            batch_count
+            if isinstance(batch_count, int) and not isinstance(batch_count, bool)
+            else None
+        )
+        with self._lock:
+            if captured_latency is not None:
+                self.provider_latency = captured_latency
+            if captured_batch is not None:
+                self.inference_batch_count = captured_batch
 
-        batch_count = getattr(source, "inference_batch_count", None)
-        if isinstance(batch_count, int) and not isinstance(batch_count, bool):
-            self.inference_batch_count = batch_count
+    def snapshot(self) -> tuple[float | None, int | None]:
+        """Return a consistent ``(latency, batch_count)`` snapshot."""
+        with self._lock:
+            return self.provider_latency, self.inference_batch_count

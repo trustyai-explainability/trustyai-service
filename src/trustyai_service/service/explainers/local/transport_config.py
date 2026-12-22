@@ -352,7 +352,7 @@ def _read_transport_config(*, require_allowlist: bool) -> HttpTransportConfig:
     allowlist = normalize_host_allowlist(
         os.getenv("TRUSTYAI_EXPLAINER_ALLOWED_HOSTS", "")
     )
-    if not allowlist:
+    if require_allowlist and not allowlist:
         _configuration_error("Outbound model host allowlist is required")
     private_allowlist = normalize_host_allowlist(
         os.getenv("TRUSTYAI_EXPLAINER_ALLOWED_PRIVATE_HOSTS", "")

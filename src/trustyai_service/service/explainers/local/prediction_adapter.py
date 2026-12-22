@@ -25,7 +25,6 @@ _CLASSIFICATION_SUM_INVALID = "Classification probabilities must sum to one"
 _TASK_INVALID = "Task must be CLASSIFICATION or REGRESSION"
 _LINK_INVALID = "SHAP link must be IDENTITY or LOGIT"
 _CLASS_INDEX_INVALID = "class_index is invalid"
-_SINGLE_PROBABILITY_NOT_DECLARED = "A single probability requires explicit opt-in"
 _WIDER_CLASS_INDEX_REQUIRED = "class_index is required for wider classification output"
 _LOGIT_PROBABILITIES_INVALID = (
     "LOGIT SHAP requires probabilities strictly inside (0, 1)"
@@ -89,8 +88,6 @@ def _normalize_classification(
     if values.shape[1] < _MIN_CLASS_COUNT and not (
         values.shape[1] == 1 and allow_single_probability
     ):
-        raise _invalid_response(_CLASSIFICATION_OUTPUT_INVALID)
-    if values.shape[1] == 0:
         raise _invalid_response(_CLASSIFICATION_OUTPUT_INVALID)
     if np.any(values < 0) or np.any(values > 1):
         raise _invalid_response(_CLASSIFICATION_PROBABILITIES_INVALID)
@@ -186,8 +183,6 @@ def selected_class_callable(
         )
         width = probabilities.shape[1]
         if width == 1:
-            if not single_probability:
-                raise _invalid_response(_SINGLE_PROBABILITY_NOT_DECLARED)
             selected = (
                 1 if class_index is None else _validate_class_index(class_index, 2)
             )
@@ -195,11 +190,9 @@ def selected_class_callable(
                 raise ProviderInvalidRequestError(_CLASS_INDEX_INVALID)
             result = probabilities[:, 0]
         else:
-            selected = 1 if class_index is None else class_index
-            if selected is None:
-                raise ProviderInvalidRequestError(_WIDER_CLASS_INDEX_REQUIRED)
             if class_index is None and width != _MIN_CLASS_COUNT:
                 raise ProviderInvalidRequestError(_WIDER_CLASS_INDEX_REQUIRED)
+            selected = 1 if class_index is None else class_index
             result = probabilities[:, _validate_class_index(selected, width)]
 
         if selected_link == "LOGIT" and not np.all((result > 0) & (result < 1)):

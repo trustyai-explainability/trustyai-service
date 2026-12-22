@@ -68,11 +68,6 @@ def _decode_id_value(value: object) -> str:
     return str(value)
 
 
-def _decode_text(value: object) -> str:
-    """Decode stored byte text while preserving ordinary string values."""
-    return _decode_id_value(value)
-
-
 def _decode_metadata_id(value: object) -> str:
     """Decode and validate one stored metadata prediction ID."""
     if isinstance(value, np.ndarray) and value.ndim == 0:
@@ -112,7 +107,9 @@ def _iter_tag_values(value: object) -> list[object]:
 
 def _is_synthetic(value: object) -> bool:
     """Return whether a metadata tag cell carries a synthetic-row tag."""
-    return any(_decode_text(tag) in _SYNTHETIC_TAGS for tag in _iter_tag_values(value))
+    return any(
+        _decode_id_value(tag) in _SYNTHETIC_TAGS for tag in _iter_tag_values(value)
+    )
 
 
 def _normalize_matrix(
@@ -200,9 +197,8 @@ async def _metadata_target_index(
 ) -> int:
     """Scan bounded metadata chunks and reject missing or duplicate IDs."""
     matches: list[int] = []
-    scan_rows = metadata_rows
-    for offset in range(0, scan_rows, _CHUNK_SIZE):
-        requested_rows = min(_CHUNK_SIZE, scan_rows - offset)
+    for offset in range(0, metadata_rows, _CHUNK_SIZE):
+        requested_rows = min(_CHUNK_SIZE, metadata_rows - offset)
         raw_metadata = await storage.read_data(
             dataset_name,
             start_row=offset,
@@ -216,9 +212,6 @@ async def _metadata_target_index(
         )
         for row_offset, row in enumerate(metadata):
             _validate_metadata_row(row)
-            if row.shape[0] <= METADATA_ID_COL:
-                msg = "Stored metadata is missing prediction IDs"
-                raise LocalDataError(msg)
             if _decode_metadata_id(row[METADATA_ID_COL]) == prediction_id:
                 matches.append(offset + row_offset)
 

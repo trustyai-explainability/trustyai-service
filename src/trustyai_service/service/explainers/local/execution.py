@@ -92,16 +92,6 @@ class PredictionExecution:
         _close_provider(self.provider)
 
 
-def create_prediction_execution(
-    spec: LocalExecutionSpec,
-    data: LocalExplanationData,
-    deadline: float,
-    transport: HttpTransportConfig | None,
-) -> PredictionExecution:
-    """Create a model-provider prediction execution for one explanation."""
-    return _create_model_execution(spec, data, deadline, transport)
-
-
 def _input_width(metadata: PredictionMetadata) -> int:
     """Return the flat feature width represented by negotiated metadata."""
     if not metadata.input_shape:
@@ -133,7 +123,7 @@ def _validate_model_width(data: LocalExplanationData, width: int) -> None:
         raise LocalDataError(msg)
 
 
-def _create_model_execution(
+def create_prediction_execution(
     spec: LocalExecutionSpec,
     data: LocalExplanationData,
     deadline: float,

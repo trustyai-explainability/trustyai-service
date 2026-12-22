@@ -1,6 +1,8 @@
 """Canonical request models shared by local LIME and SHAP explainers."""
 
-from pydantic import AnyHttpUrl, BaseModel, ConfigDict, field_validator
+from urllib.parse import urlsplit
+
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, field_validator
 
 from trustyai_service.service.explainers.local.types import TaskType
 
@@ -22,11 +24,11 @@ class LocalExplanationModelConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     base_url: AnyHttpUrl
-    model_name: str
-    model_version: str | None = None
+    model_name: str = Field(max_length=255)
+    model_version: str | None = Field(default=None, max_length=255)
     task: TaskType
-    input_name: str | None = None
-    output_name: str | None = None
+    input_name: str | None = Field(default=None, max_length=255)
+    output_name: str | None = Field(default=None, max_length=255)
 
     @field_validator("model_name", "model_version", "input_name", "output_name")
     @classmethod
@@ -39,6 +41,30 @@ class LocalExplanationModelConfig(BaseModel):
             or _contains_control_character(value)
         ):
             msg = "model and tensor names must be non-blank path-safe segments"
+            raise ValueError(msg)
+        return value
+
+    @field_validator("base_url", mode="before")
+    @classmethod
+    def validate_raw_base_url(cls, value: object) -> object:
+        """Reject unsafe raw URL text before Pydantic normalizes it away."""
+        if not isinstance(value, str):
+            return value
+        if _contains_control_character(value) or "%" in value or "\\" in value:
+            msg = "base_url must be an HTTP(S) URL without credentials or unsafe components"
+            raise ValueError(msg)
+        try:
+            parsed = urlsplit(value)
+        except ValueError:
+            return value
+        if (
+            parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+            or any(segment in {".", ".."} for segment in parsed.path.split("/"))
+        ):
+            msg = "base_url must be an HTTP(S) URL without credentials or unsafe components"
             raise ValueError(msg)
         return value
 

@@ -130,6 +130,4 @@ def build_router() -> APIRouter:
     return local_router
 
 
-router = build_router()
-
-__all__ = ["build_router", "router"]
+__all__ = ["build_router"]
