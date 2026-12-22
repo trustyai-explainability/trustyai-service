@@ -93,6 +93,8 @@ def _validate_metadata_row(row: np.ndarray) -> None:
 
 def _is_synthetic(value: object) -> bool:
     """Return whether a metadata tag cell carries a synthetic-row tag."""
+
+
 def _is_synthetic(value: object) -> bool:
     """Return whether a metadata tag cell carries a synthetic-row tag."""
     return is_synthetic_tag(value)

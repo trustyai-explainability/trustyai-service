@@ -26,6 +26,7 @@ from prometheus_client import Counter
 if TYPE_CHECKING:
     from trustyai_service.service.data.storage.maria.maria import MariaDBStorage
 
+from trustyai_service.service.data.storage import pvc_index
 from trustyai_service.service.serialization import deserialize_rows
 
 logger = logging.getLogger(__name__)
@@ -405,10 +406,16 @@ class PVCToDBMigrator:
         """
         try:
             with h5py.File(hdf5_file, "r") as h5f:
-                if len(h5f.keys()) == 0:
+                dataset_names = [
+                    name
+                    for name in h5f
+                    if name != pvc_index.INDEX_GROUP
+                    and isinstance(h5f[name], h5py.Dataset)
+                ]
+                if not dataset_names:
                     return False, "File contains no datasets"
 
-                for dataset_name in h5f:
+                for dataset_name in dataset_names:
                     dataset = h5f[dataset_name]
 
                     # Check required attributes exist
@@ -601,7 +608,12 @@ class PVCToDBMigrator:
         total_rows = 0
 
         with h5py.File(hdf5_file, "r") as h5f:
-            for dataset_name in h5f:
+            dataset_names = [
+                name
+                for name in h5f
+                if name != pvc_index.INDEX_GROUP and isinstance(h5f[name], h5py.Dataset)
+            ]
+            for dataset_name in dataset_names:
                 dataset = h5f[dataset_name]
                 dataset_rows = len(dataset)
                 column_names = list(dataset.attrs.get("column_names", []))

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -28,6 +29,10 @@ from trustyai_service.service.constants import (
     PROTECTED_DATASET_SUFFIX,
 )
 from trustyai_service.service.data.exceptions import StorageReadError
+from trustyai_service.service.data.metadata.row_validation import (
+    decode_metadata_id,
+    validate_metadata_row,
+)
 from trustyai_service.service.data.metadata.storage_metadata import StorageMetadata
 from trustyai_service.service.data.modelmesh_parser import PartialPayload
 from trustyai_service.service.data.storage import pvc_index
@@ -57,6 +62,7 @@ PARTIAL_OUTPUT_NAME = (
     PROTECTED_DATASET_SUFFIX + PARTIAL_PAYLOAD_DATASET_NAME + "_outputs"
 )
 MAX_VOID_TYPE_LENGTH = 1024
+_BATCH_WRITE: ContextVar[bool] = ContextVar("pvc_batch_write", default=False)
 
 
 class H5PYContext:
@@ -140,20 +146,6 @@ class PVCStorage(StorageInterface):
         else:
             self.locks = {}
         self.global_lock = asyncio.Lock()
-        # Tracks (input_dataset -> row count) for which a full rebuild already
-        # proved unable to converge (e.g. metadata shorter than input after a
-        # partial batch commit). Used to fall back to the scan path without a
-        # rebuild per request. Keyed per data generation: a subsequent ingest
-        # grows the mismatch and triggers exactly one new rebuild attempt.
-        self._rebuild_futile: dict[str, int] = {}
-
-    def _rebuild_is_futile(self, input_dataset: str, rows: int) -> bool:
-        """Return whether a rebuild at this row count already failed to converge."""
-        return self._rebuild_futile.get(input_dataset) == rows
-
-    def _mark_rebuild_futile(self, input_dataset: str, rows: int) -> None:
-        """Record that a rebuild at this row count failed to converge."""
-        self._rebuild_futile[input_dataset] = rows
 
     def _get_filename(self, dataset_name: str) -> str:
         """Get the H5PY filename of a particular dataset.
@@ -425,6 +417,31 @@ class PVCStorage(StorageInterface):
         else:
             await self._write_raw_data(dataset_name, np.array(new_rows), column_names)
 
+        if not _BATCH_WRITE.get():
+            allocated = self.allocate_valid_dataset_name(dataset_name)
+            if allocated.endswith(METADATA_SUFFIX):
+                await self._invalidate_index(
+                    allocated[: -len(METADATA_SUFFIX)] + INPUT_SUFFIX
+                )
+            elif allocated.endswith(INPUT_SUFFIX):
+                await self._invalidate_index(allocated)
+
+    async def _invalidate_index(self, input_dataset: str) -> None:
+        """Drop the derived index for one input dataset, if present."""
+        try:
+            async with self.get_lock(input_dataset):
+                if not self._dataset_file_exists(input_dataset):
+                    return
+                with H5PYContext(self, input_dataset, "a") as db:
+                    if pvc_index.INDEX_GROUP in db:
+                        del db[pvc_index.INDEX_GROUP]
+        except Exception:
+            logger.warning(
+                "Failed to invalidate explainer index for %s",
+                input_dataset,
+                exc_info=True,
+            )
+
     async def write_data_batch(
         self, datasets: list[tuple[str, np.ndarray, list[str]]]
     ) -> None:
@@ -432,21 +449,22 @@ class PVCStorage(StorageInterface):
 
         Index maintenance is bounded by the batch, never the dataset: it appends
         one entry per new row. The index is derived state, so a failure after the
-        data write leaves a lagging index that the read path repairs.
+        data write leaves a lagging index that the read path rebuilds or scans.
         """
         batch_names = {name for name, _rows, _columns in datasets}
+        allocated_batch = {
+            self.allocate_valid_dataset_name(name) for name in batch_names
+        }
         pending: list[tuple[object, str, int]] = []
         for name, rows, _columns in datasets:
             if not name.endswith(METADATA_SUFFIX):
                 continue
             input_dataset = name[: -len(METADATA_SUFFIX)] + INPUT_SUFFIX
             if input_dataset not in batch_names:
-                # Ground-truth or metadata-only writes carry no new input rows.
                 continue
             try:
                 start_row = await self.dataset_rows(input_dataset)
             except MissingH5PYDataError:
-                # First batch for the model: the dataset does not exist yet.
                 start_row = 0
             except Exception:
                 logger.warning(
@@ -456,39 +474,59 @@ class PVCStorage(StorageInterface):
                 continue
             pending.append((rows, input_dataset, start_row))
 
-        await super().write_data_batch(datasets)
+        token = _BATCH_WRITE.set(True)
+        try:
+            await super().write_data_batch(datasets)
+        finally:
+            _BATCH_WRITE.reset(token)
 
+        indexed_inputs = {
+            self.allocate_valid_dataset_name(input_dataset)
+            for _rows, input_dataset, _start in pending
+        }
         for rows, input_dataset, start_row in pending:
             try:
                 await self._record_batch(input_dataset, rows, start_row)
             except Exception:
-                # Data is already committed. A missing or partial index is repaired
-                # by the next read, so a derived-state failure must not invite the
-                # caller to retry the batch and duplicate rows.
+                await self._invalidate_index(input_dataset)
                 logger.exception(
                     "Failed to update explainer index for %s; reads will rebuild it",
                     input_dataset,
                 )
 
+        for allocated in allocated_batch:
+            if allocated.endswith(INPUT_SUFFIX):
+                if allocated not in indexed_inputs:
+                    await self._invalidate_index(allocated)
+            elif allocated.endswith(METADATA_SUFFIX):
+                input_dataset = allocated[: -len(METADATA_SUFFIX)] + INPUT_SUFFIX
+                if input_dataset not in allocated_batch:
+                    await self._invalidate_index(input_dataset)
+
     async def _record_batch(
         self, input_dataset: str, metadata_rows: object, start_row: int
     ) -> None:
-        """Append one metadata batch to the index for `input_dataset`.
-
-        The row-count check and the append run under the same dataset lock. A
-        concurrent batch either records before this one and makes the count stale,
-        or waits until this append completes. That keeps the organic array in
-        ascending row order, which `organic_tail` relies on.
-        """
+        """Append one metadata batch to the index for `input_dataset`."""
         rows = list(metadata_rows)  # type: ignore[call-overload]
-        ids = [_decode_text(row[METADATA_ID_COL]) for row in rows]
+        for row in rows:
+            validate_metadata_row(row)
+        ids = [decode_metadata_id(row[METADATA_ID_COL]) for row in rows]
         organic = [
             start_row + position
             for position, row in enumerate(rows)
             if not _synthetic_from_row(row)
         ]
         allocated = self.allocate_valid_dataset_name(input_dataset)
+        metadata_dataset = allocated[: -len(INPUT_SUFFIX)] + METADATA_SUFFIX
         expected_rows = start_row + len(rows)
+        try:
+            metadata_total = await self.dataset_rows(metadata_dataset)
+        except MissingH5PYDataError as exc:
+            msg = "metadata dataset is missing"
+            raise ValueError(msg) from exc
+        if metadata_total != expected_rows:
+            msg = "metadata and input row counts are misaligned"
+            raise ValueError(msg)
         async with self.get_lock(input_dataset):
             with H5PYContext(self, input_dataset, "a") as db:
                 if allocated not in db:
@@ -498,19 +536,11 @@ class PVCStorage(StorageInterface):
                     )
                     return
                 if int(db[allocated].shape[0]) != expected_rows:
-                    # A concurrent or failed write left the dataset an unexpected
-                    # size; leave the index lagging rather than recording wrong rows.
-                    logger.warning(
-                        "Skipping index update for %s: row count changed during write",
-                        input_dataset,
-                    )
-                    return
+                    msg = "input row count changed during write"
+                    raise ValueError(msg)
                 try:
                     pvc_index.record(db, ids, start_row, organic)
                 except Exception:
-                    # A failed append may have written a prefix of the index. Drop
-                    # the group so the next read rebuilds instead of trusting a
-                    # partial index.
                     if pvc_index.INDEX_GROUP in db:
                         del db[pvc_index.INDEX_GROUP]
                     raise
@@ -537,10 +567,13 @@ class PVCStorage(StorageInterface):
         # inside the locked rebuild keeps a concurrent ingest from making the
         # rebuilt index lead the data.
         metadata = await self.read_data(metadata_dataset)
-        ids = [_decode_text(row[METADATA_ID_COL]) for row in metadata]
+        rows = list(metadata)
+        for row in rows:
+            validate_metadata_row(row)
+        ids = [decode_metadata_id(row[METADATA_ID_COL]) for row in rows]
         organic = [
             position
-            for position, row in enumerate(metadata)
+            for position, row in enumerate(rows)
             if not _synthetic_from_row(row)
         ]
         async with self.get_lock(input_dataset):
@@ -554,16 +587,8 @@ class PVCStorage(StorageInterface):
         with H5PYContext(self, input_dataset, "a") as db:
             rows = int(db[allocated].shape[0]) if allocated in db else 0
             if len(ids) != rows:
-                logger.warning(
-                    "explainer index rebuild clamped metadata ids to input rows",
-                    extra={
-                        "input_dataset": input_dataset,
-                        "metadata_rows": len(ids),
-                        "input_rows": rows,
-                    },
-                )
-            ids = ids[:rows]
-            organic = [position for position in organic if position < rows]
+                msg = "metadata and input row counts are misaligned"
+                raise ValueError(msg)
             return pvc_index.rebuild(db, ids, organic)
 
     async def _indexed_file(
@@ -603,14 +628,6 @@ class PVCStorage(StorageInterface):
                             )
                         else:
                             return self._index_file(input_dataset), stats, True
-                    if stats.indexed_rows < rows and self._rebuild_is_futile(
-                        input_dataset, rows
-                    ):
-                        # Already rebuilt at this data generation without
-                        # converging; serve the clamped index as-is. Lookups
-                        # inside its range still hit; ids beyond miss and fall
-                        # back to the scan.
-                        return self._index_file(input_dataset), stats, True
                     # fall through to the rebuild
             except OSError:
                 if not self._dataset_file_exists(input_dataset):
@@ -623,41 +640,32 @@ class PVCStorage(StorageInterface):
                         False,
                     )
         metadata = await self.read_data(model_id + METADATA_SUFFIX)
-        ids = [_decode_text(row[METADATA_ID_COL]) for row in metadata]
+        rows_list = list(metadata)
+        for row in rows_list:
+            validate_metadata_row(row)
+        ids = [decode_metadata_id(row[METADATA_ID_COL]) for row in rows_list]
         organic = [
             position
-            for position, row in enumerate(metadata)
+            for position, row in enumerate(rows_list)
             if not _synthetic_from_row(row)
         ]
         async with self.get_lock(input_dataset):
             with H5PYContext(self, input_dataset, "a") as db:
                 rows = int(db[allocated].shape[0]) if allocated in db else 0
-                # The index may lag, never lead: clamp to the rows the input
-                # dataset actually holds.
-                ids = ids[:rows]
-                organic = [position for position in organic if position < rows]
-                if len(metadata) != rows:
-                    logger.warning(
-                        "explainer index rebuild clamped metadata ids to input rows",
-                        extra={
-                            "input_dataset": input_dataset,
-                            "metadata_rows": len(metadata),
-                            "input_rows": rows,
-                        },
-                    )
+                if len(ids) != rows:
+                    msg = "metadata and input row counts are misaligned"
+                    raise OSError(msg)
                 stats = pvc_index.rebuild(db, ids, organic)
-                if stats.indexed_rows < rows:
-                    # Rebuilt but cannot converge at this data generation:
-                    # remember it so subsequent reads serve the clamped index
-                    # instead of paying a full metadata deserialize per read.
-                    self._mark_rebuild_futile(input_dataset, rows)
+                if stats.indexed_rows != rows:
+                    msg = "explainer index rebuild did not converge"
+                    raise OSError(msg)
                 return self._index_file(input_dataset), stats, True
 
     async def data_version(self, model_id: str) -> int:
         """Return the ingest version recorded with the explainer index."""
         try:
             _path, stats, _writable = await self._indexed_file(model_id)
-        except (MissingH5PYDataError, OSError):
+        except (MissingH5PYDataError, OSError, ValueError):
             return 0
         return stats.version
 
@@ -666,7 +674,7 @@ class PVCStorage(StorageInterface):
         input_dataset = model_id + INPUT_SUFFIX
         try:
             _path, _stats, _writable = await self._indexed_file(model_id)
-        except MissingH5PYDataError:
+        except (MissingH5PYDataError, OSError, ValueError):
             return None
         async with self.get_lock(input_dataset):
             try:
@@ -689,6 +697,9 @@ class PVCStorage(StorageInterface):
             _path, stats, writable = await self._indexed_file(model_id)
         except MissingH5PYDataError:
             return []
+        except ValueError as exc:
+            msg = "explainer index is unusable"
+            raise OSError(msg) from exc
         if not writable:
             rows = await self.dataset_rows(input_dataset)
             if stats.indexed_rows != rows:
@@ -747,22 +758,32 @@ class PVCStorage(StorageInterface):
         return read
 
     async def delete_dataset(self, dataset_name: str) -> None:
-        """Delete dataset data, ignoring non-existent datasets."""
+        """Delete dataset data, ignoring non-existent datasets.
+
+        Deleting an input dataset also removes its derived index. Deleting a
+        metadata dataset invalidates the corresponding input index so a later
+        tag rewrite cannot be served from stale organic rows.
+        """
         allocated_dataset_name = self.allocate_valid_dataset_name(dataset_name)
+        is_input = allocated_dataset_name.endswith(INPUT_SUFFIX)
+        is_metadata = allocated_dataset_name.endswith(METADATA_SUFFIX)
         async with self.get_lock(allocated_dataset_name):
-            # Check if HDF5 file exists before opening to prevent phantom file creation
-            # Opening in "a" mode creates the file if it doesn't exist
             filename = Path(self._get_filename(allocated_dataset_name))
-            if not filename.exists():
-                return
-            try:
-                with H5PYContext(self, allocated_dataset_name, "a") as db:
-                    if allocated_dataset_name in db:
-                        del db[allocated_dataset_name]
-                    if allocated_dataset_name in self.locks:
-                        del self.locks[allocated_dataset_name]
-            except MissingH5PYDataError:
-                pass
+            if filename.exists():
+                try:
+                    with H5PYContext(self, allocated_dataset_name, "a") as db:
+                        if allocated_dataset_name in db:
+                            del db[allocated_dataset_name]
+                        if is_input and pvc_index.INDEX_GROUP in db:
+                            del db[pvc_index.INDEX_GROUP]
+                        if allocated_dataset_name in self.locks:
+                            del self.locks[allocated_dataset_name]
+                except MissingH5PYDataError:
+                    pass
+        if is_metadata:
+            await self._invalidate_index(
+                allocated_dataset_name[: -len(METADATA_SUFFIX)] + INPUT_SUFFIX
+            )
 
     async def get_original_column_names(self, dataset_name: str) -> list[str]:
         """Get the original column names associated with this model, prior to any name mapping."""
