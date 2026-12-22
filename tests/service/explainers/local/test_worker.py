@@ -172,6 +172,17 @@ async def test_rejects_only_when_the_queue_is_full(
     assert await waiter == "second"
 
 
+def test_default_capacity_scales_with_cpu_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Capacity keeps the four-slot-per-CPU default and its upper bound."""
+    monkeypatch.setattr(worker_module, "_cpu_count", lambda: 8)
+    assert worker_module._default_capacity() == 32
+    monkeypatch.setattr(worker_module, "_cpu_count", lambda: 64)
+    # Still bounded, so a large host does not admit an unbounded burst.
+    assert worker_module._default_capacity() == worker_module._MAX_CAPACITY
+
+
 def test_capacity_defaults_to_a_cpu_derived_value() -> None:
     """Default capacity is bounded, positive and CPU derived."""
     assert 1 <= worker_module._default_capacity() <= worker_module._MAX_CAPACITY
@@ -205,7 +216,7 @@ async def test_admission_wait_counts_toward_the_budget(
     releaser = asyncio.create_task(release_soon())
     started = time.monotonic()
     with pytest.raises(TimeoutError):
-        await run_local_worker(lambda: time.sleep(0.3) or "second", 0.25)
+        await run_local_worker(lambda: time.sleep(0.22) or "second", 0.25)
     elapsed = time.monotonic() - started
 
     assert elapsed < 0.4, "admission wait was not subtracted from the work budget"
@@ -224,3 +235,43 @@ def test_cpu_count_falls_back_when_affinity_is_unavailable(
     monkeypatch.setattr(worker_module.os, "sched_getaffinity", fail, raising=False)
     monkeypatch.setattr(worker_module.os, "cpu_count", lambda: 3)
     assert worker_module._cpu_count() == 3
+
+
+def test_default_queue_depth_matches_capacity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Queue default scales with capacity so a burst waits instead of rejecting."""
+    monkeypatch.delenv("TRUSTYAI_EXPLAINER_MAX_CONCURRENCY", raising=False)
+    monkeypatch.delenv("TRUSTYAI_EXPLAINER_QUEUE_DEPTH", raising=False)
+    capacity = worker_module._positive_int(
+        "TRUSTYAI_EXPLAINER_MAX_CONCURRENCY",
+        worker_module._default_capacity(),
+    )
+    queue = worker_module._positive_int("TRUSTYAI_EXPLAINER_QUEUE_DEPTH", capacity)
+    assert queue == capacity
+
+
+def test_capacity_and_queue_reject_fractional_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fractional settings must not truncate to a zero-capacity service."""
+    monkeypatch.setenv("TRUSTYAI_EXPLAINER_MAX_CONCURRENCY", "0.5")
+    monkeypatch.setenv("TRUSTYAI_EXPLAINER_QUEUE_DEPTH", "0.5")
+    assert worker_module._positive_int("TRUSTYAI_EXPLAINER_MAX_CONCURRENCY", 7) == 7
+    assert worker_module._positive_int("TRUSTYAI_EXPLAINER_QUEUE_DEPTH", 7) == 7
+
+
+def test_release_grants_slot_directly_to_oldest_waiter() -> None:
+    """A released slot cannot be taken by a newcomer before the waiter resumes."""
+    state = worker_module._Admission()
+    state.available = 0
+    loop = asyncio.new_event_loop()
+    try:
+        waiter = loop.create_future()
+        state.waiters.append(waiter)
+        worker_module._release_slot(state)
+        assert waiter.done()
+        assert state.available == 0
+        assert not state.waiters
+    finally:
+        loop.close()

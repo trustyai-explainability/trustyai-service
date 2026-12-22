@@ -412,25 +412,29 @@ async def load_local_explanation_data(
                     # shadow read; in pure index mode a zero records the hit.
                     metrics.record_index_hit()
                 if mode == "shadow":
+                    observed_rows: list[int] = []
                     try:
                         scanned = await _load_by_scanning(
                             storage,
                             model_id,
                             normalized_prediction_id,
                             max_background_rows,
+                            observed_rows=observed_rows,
                         )
                     except (LocalDataError, OSError) as exc:
                         # Shadow comparison must not turn a valid indexed result into a
-                        # failed request. A scan that examined nothing still owes one
-                        # rows_scanned observation so gate A6/A7 see a signal.
+                        # failed request.
                         logger.warning(
                             "shadow scan failed for model=%s; serving the indexed result",
                             model_id,
                             exc_info=exc,
                         )
-                        metrics.record_scan(0)
                     else:
                         _compare_index_and_scan(indexed=indexed, scanned=scanned)
+                    finally:
+                        # Exactly one observation per request: the scan's own
+                        # record is suppressed while it reports into the list.
+                        metrics.record_scan(observed_rows[0] if observed_rows else 0)
                 return indexed
 
         return await _load_by_scanning(
@@ -522,8 +526,14 @@ async def _load_by_scanning(
     model_id: str,
     prediction_id: str,
     max_background_rows: int,
+    *,
+    observed_rows: list[int] | None = None,
 ) -> LocalExplanationData:
-    """Load an explanation by scanning stored metadata and rows."""
+    """Load an explanation by scanning stored metadata and rows.
+
+    When ``observed_rows`` is supplied, the row count is appended there instead
+    of being recorded, so a caller can emit exactly one observation.
+    """
     input_dataset = model_id + INPUT_SUFFIX
     metadata_dataset = model_id + METADATA_SUFFIX
 
@@ -540,7 +550,10 @@ async def _load_by_scanning(
         prediction_id=prediction_id,
     )
 
-    metrics.record_scan(input_rows)
+    if observed_rows is not None:
+        observed_rows.append(input_rows)
+    else:
+        metrics.record_scan(input_rows)
     background = await _load_background(
         storage,
         _BackgroundSpec(
