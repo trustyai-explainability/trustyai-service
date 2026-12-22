@@ -417,3 +417,23 @@ async def test_permanently_short_metadata_does_not_rebuild_per_read(
 
     # The first read attempts one rebuild; the futility marker prevents a loop.
     assert calls == 1
+
+
+def test_shadow_scan_records_one_observation_when_background_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A shadow scan that fails after its row count records exactly once."""
+    storage, prediction_id = asyncio.run(_seeded_storage(tmp_path))
+    monkeypatch.setattr(feature_flags, "EXPLAINER_INDEX_MODE", "shadow")
+    recorded: list[int] = []
+    monkeypatch.setattr(loader_module.metrics, "record_scan", recorded.append)
+
+    async def fail_background(*_args: object, **_kwargs: object) -> None:
+        msg = "simulated background failure"
+        raise LocalDataError(msg)
+
+    monkeypatch.setattr(loader_module, "_load_background", fail_background)
+    loaded = _load(storage, prediction_id)
+
+    assert loaded.prediction_id == prediction_id
+    assert recorded == [5]

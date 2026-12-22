@@ -8,7 +8,7 @@ arrival. This module replaces it with:
 * capacity derived from the host CPU by default (``min(32, 4 x cpu)`` via
   ``os.sched_getaffinity``; cgroup CPU quota is not consulted), overridable
   with ``TRUSTYAI_EXPLAINER_MAX_CONCURRENCY``;
-* a bounded wait queue (``TRUSTYAI_EXPLAINER_QUEUE_DEPTH``, default equal to the
+* a bounded wait queue (``TRUSTYAI_EXPLAINER_QUEUE_DEPTH``, default the
   capacity) so a burst is absorbed rather than rejected;
 * a separate admission wait (``TRUSTYAI_EXPLAINER_ADMISSION_TIMEOUT``, default
   5 seconds) so a queued request cannot consume its whole execution budget while
@@ -35,7 +35,8 @@ import logging
 import math
 import os
 import time
-from collections.abc import Callable
+from collections import deque
+from contextlib import suppress
 from typing import TYPE_CHECKING, cast
 from weakref import WeakKeyDictionary
 
@@ -48,7 +49,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 _MAX_CAPACITY = 32
-_CPU_MULTIPLIER = 4
+_CAPACITY_PER_CPU = 4
 
 
 def _cpu_count() -> int:
@@ -66,46 +67,54 @@ def _cpu_count() -> int:
 
 def _default_capacity() -> int:
     """Derive admission capacity from the CPUs available to this process."""
-    return max(1, min(_MAX_CAPACITY, _CPU_MULTIPLIER * _cpu_count()))
+    return max(1, min(_MAX_CAPACITY, _CAPACITY_PER_CPU * _cpu_count()))
 
 
-def _positive_number(name: str, default: float, cast: Callable[[str], float]) -> float:
+def _positive_number(name: str, default: float) -> float:
     """Read a positive finite number, falling back on malformed values."""
     raw = os.getenv(name)
     if raw is None:
         return default
     try:
-        value = cast(raw)
+        value = float(raw)
     except ValueError:
         logger.warning("Ignoring non-numeric %s=%r; using %s", name, raw, default)
         return default
     if not math.isfinite(value) or value <= 0:
+        logger.warning("Ignoring invalid %s=%r; using %s", name, raw, default)
+        return default
+    return value
+
+
+def _positive_int(name: str, default: int) -> int:
+    """Read a positive integer, falling back on malformed values."""
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning("Ignoring non-integer %s=%r; using %s", name, raw, default)
+        return default
+    if value < 1:
         logger.warning("Ignoring non-positive %s=%r; using %s", name, raw, default)
         return default
     return value
 
 
-CAPACITY = int(
-    _positive_number(
-        "TRUSTYAI_EXPLAINER_MAX_CONCURRENCY", float(_default_capacity()), float
-    )
-)
-QUEUE_DEPTH = int(
-    _positive_number("TRUSTYAI_EXPLAINER_QUEUE_DEPTH", float(CAPACITY), float)
-)
-ADMISSION_TIMEOUT = _positive_number("TRUSTYAI_EXPLAINER_ADMISSION_TIMEOUT", 5.0, float)
+CAPACITY = _positive_int("TRUSTYAI_EXPLAINER_MAX_CONCURRENCY", _default_capacity())
+QUEUE_DEPTH = _positive_int("TRUSTYAI_EXPLAINER_QUEUE_DEPTH", CAPACITY)
+ADMISSION_TIMEOUT = _positive_number("TRUSTYAI_EXPLAINER_ADMISSION_TIMEOUT", 5.0)
 
 
 class _Admission:
-    """Per-loop admission state: FIFO slots plus the number of waiting callers."""
+    """Per-loop admission state: free slots and a FIFO of granted waiters."""
 
-    __slots__ = ("slots", "waiting")
+    __slots__ = ("available", "waiters")
 
     def __init__(self) -> None:
-        self.slots: asyncio.Queue[None] = asyncio.Queue()
-        for _ in range(CAPACITY):
-            self.slots.put_nowait(None)
-        self.waiting = 0
+        self.available = CAPACITY
+        self.waiters: deque[asyncio.Future[None]] = deque()
 
 
 _STATES: WeakKeyDictionary[AbstractEventLoop, _Admission] = WeakKeyDictionary()
@@ -126,6 +135,46 @@ def _admission() -> _Admission:
     return state
 
 
+def _release_slot(state: _Admission) -> None:
+    """Grant a free slot to the oldest waiter, or return it to the pool."""
+    while state.waiters:
+        waiter = state.waiters.popleft()
+        if not waiter.done():
+            waiter.set_result(None)
+            return
+    state.available += 1
+
+
+def _abandon_waiter(state: _Admission, waiter: asyncio.Future[None]) -> None:
+    """Remove a waiter that timed out or was cancelled, preserving its grant."""
+    with suppress(ValueError):
+        state.waiters.remove(waiter)
+    if waiter.done() and not waiter.cancelled():
+        _release_slot(state)
+
+
+async def _acquire_slot(state: _Admission, duration: float) -> None:
+    """Acquire a slot directly or wait in FIFO order behind existing waiters."""
+    if state.available > 0 and not state.waiters:
+        state.available -= 1
+        return
+    if len(state.waiters) >= QUEUE_DEPTH:
+        msg = "Local explainer capacity is exhausted"
+        raise LocalWorkerCapacityError(msg)
+    waiter = asyncio.get_running_loop().create_future()
+    state.waiters.append(waiter)
+    admission_wait = min(max(duration, 0.0), ADMISSION_TIMEOUT)
+    try:
+        await asyncio.wait_for(asyncio.shield(waiter), admission_wait)
+    except TimeoutError as exc:
+        _abandon_waiter(state, waiter)
+        msg = "Local explainer capacity is exhausted"
+        raise LocalWorkerCapacityError(msg) from exc
+    except BaseException:
+        _abandon_waiter(state, waiter)
+        raise
+
+
 def _hold_slot_until_thread_exits[T](task: asyncio.Task[T], state: _Admission) -> None:
     """Hold the admission slot until the underlying thread exits.
 
@@ -136,7 +185,7 @@ def _hold_slot_until_thread_exits[T](task: asyncio.Task[T], state: _Admission) -
     """
 
     def _finish(done: asyncio.Task[T]) -> None:
-        state.slots.put_nowait(None)
+        _release_slot(state)
         try:
             error = done.exception()
         except asyncio.CancelledError:
@@ -168,27 +217,11 @@ async def run_local_worker[T](function: Callable[[], T], duration: float) -> T:
     """
     started = time.monotonic()
     state = _admission()
-    if state.waiting or state.slots.empty():
-        if state.waiting >= QUEUE_DEPTH:
-            msg = "Local explainer capacity is exhausted"
-            raise LocalWorkerCapacityError(msg)
-        state.waiting += 1
-        admission_wait = min(max(duration, 0.0), ADMISSION_TIMEOUT)
-        try:
-            await asyncio.wait_for(state.slots.get(), admission_wait)
-        except TimeoutError as exc:
-            msg = "Local explainer capacity is exhausted"
-            raise LocalWorkerCapacityError(msg) from exc
-        finally:
-            state.waiting -= 1
-    else:
-        # Queue.get on a non-empty queue completes without yielding, so the slot
-        # cannot be stolen between the empty check and the get.
-        await state.slots.get()
+    await _acquire_slot(state, duration)
 
     remaining = duration - (time.monotonic() - started)
     if remaining <= 0:
-        state.slots.put_nowait(None)
+        _release_slot(state)
         msg = "Local explainer capacity is exhausted"
         raise LocalWorkerCapacityError(msg)
 
@@ -203,14 +236,14 @@ async def run_local_worker[T](function: Callable[[], T], duration: float) -> T:
             except BaseException as error:  # noqa: BLE001
                 return False, error
             finally:
-                state.slots.put_nowait(None)
+                _release_slot(state)
 
         bridge_task = asyncio.create_task(bridge())
     except BaseException:
         if task is not None:
             _hold_slot_until_thread_exits(task, state)
         else:
-            state.slots.put_nowait(None)
+            _release_slot(state)
         raise
     succeeded, result = await asyncio.wait_for(asyncio.shield(bridge_task), remaining)
     if succeeded:
