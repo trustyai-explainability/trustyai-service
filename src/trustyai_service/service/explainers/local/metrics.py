@@ -1,8 +1,8 @@
 """Prometheus metrics for the local explainer read path.
 
-These exist so the performance gate can assert properties it cannot see from
-outside the process: how many metadata rows an explanation examined, whether the
-index and the scan agreed, and how long loading took.
+These exist so operators can see degraded mode: how many rows a read path
+had to examine and how long loading took. ``rows_scanned == 0`` means the
+index answered; anything proportional to the dataset means a scan happened.
 
 Deliberately no model-name labels: the number of models is unbounded and a
 per-model label would multiply series without a question that needs it.
@@ -27,20 +27,6 @@ STORAGE_SECONDS = Histogram(
     buckets=(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.5, 1.0, 5.0),
 )
 
-# Shadow mode disagreements between the indexed and scanned views of a request.
-INDEX_MISMATCH = Counter(
-    "trustyai_explanation_index_mismatch_total",
-    "Requests where the explainer index disagreed with the scanning read path.",
-)
-
-# Rebuilds triggered when a read finds the index stale or corrupt. A slow-burn
-# rebuild regime is otherwise invisible: every read succeeds via the index, so
-# nothing looks wrong until a rebuild itself starts failing.
-INDEX_REBUILD = Counter(
-    "trustyai_explanation_index_rebuild_total",
-    "Index rebuilds triggered by a stale or corrupt read path.",
-)
-
 
 # Requests that fell back to scanning, by reason. Without this a broken index
 # degrades silently to the O(rows) path that the index exists to remove.
@@ -56,11 +42,6 @@ def record_scan(rows: int) -> None:
     ROWS_SCANNED.observe(float(rows))
 
 
-def record_index_hit() -> None:
-    """Record that a read resolved the row from the index without scanning."""
-    ROWS_SCANNED.observe(0.0)
-
-
 def record_storage_seconds(seconds: float) -> None:
     """Record the storage phase duration for one explanation."""
     STORAGE_SECONDS.observe(max(seconds, 0.0))
@@ -69,16 +50,6 @@ def record_storage_seconds(seconds: float) -> None:
 def record_index_fallback(reason: str) -> None:
     """Record one read that fell back to scanning."""
     INDEX_FALLBACK.labels(reason=reason).inc()
-
-
-def record_index_mismatch() -> None:
-    """Record one disagreement between the index and the scan."""
-    INDEX_MISMATCH.inc()
-
-
-def record_index_rebuild() -> None:
-    """Record one index rebuild triggered by a stale or corrupt read."""
-    INDEX_REBUILD.inc()
 
 
 # Materialize the labeled series at import so /metrics exposes them even before
