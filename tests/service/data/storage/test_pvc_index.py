@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import asyncio
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -13,10 +14,7 @@ from trustyai_service.service.constants import (
     SYNTHETIC_TAG,
 )
 from trustyai_service.service.data.storage import pvc_index
-from trustyai_service.service.data.storage.pvc import H5PYContext, PVCStorage
-
-if TYPE_CHECKING:
-    from pathlib import Path
+from trustyai_service.service.data.storage.pvc import PVCStorage
 
 MODEL = "indexed-model"
 FEATURES = ["feature-0", "feature-1"]
@@ -357,7 +355,7 @@ async def test_committed_row_count_ignores_uncommitted_id_tail(
     )
     assert await storage.explanation_rows(MODEL, "id-0", 5) is not None
 
-    with H5PYContext(storage, f"{MODEL}{INPUT_SUFFIX}", "a") as db:
+    with storage._open_index(f"{MODEL}{INPUT_SUFFIX}", "a") as db:
         group = db[pvc_index.INDEX_GROUP]
         group["ids"].resize(5, axis=0)  # type: ignore[index]
         group["ids"][4] = b"ghost"  # type: ignore[index]
@@ -476,10 +474,42 @@ async def test_missing_sorted_view_is_rebuilt_before_lookup(tmp_path: Path) -> N
     )
     assert await storage.explanation_rows(MODEL, "id-0", 5) is not None
 
-    with H5PYContext(storage, f"{MODEL}{INPUT_SUFFIX}", "a") as db:
+    with storage._open_index(f"{MODEL}{INPUT_SUFFIX}", "a") as db:
         del db[f"{pvc_index.INDEX_GROUP}/sorted_rows"]
         db[pvc_index.INDEX_GROUP].attrs[pvc_index.DIRTY_ATTR] = False
 
     explanation = await storage.explanation_rows(MODEL, "id-0", 5)
     assert explanation is not None
     np.testing.assert_array_equal(explanation[0][0], rows[0])
+
+
+def test_index_lives_outside_the_data_file(tmp_path: Path) -> None:
+    """The index must not share a file with inference data.
+
+    Older service and migration code iterates every key of the data file and
+    requires a ``column_names`` attribute. A group in that file makes the PVC to
+    DB migration fail, which would break an upgrade from the previous release.
+    """
+    import h5py  # noqa: PLC0415
+
+    storage = _storage(tmp_path)
+    asyncio.run(_write_model(storage))
+    asyncio.run(storage.rebuild_explainer_index(MODEL))
+
+    data_file = Path(storage._get_filename(f"{MODEL}{INPUT_SUFFIX}"))
+    index_dir = tmp_path / "explainer-index"
+    assert data_file.is_file()
+    assert index_dir.is_dir()
+    assert list(index_dir.glob("*.hdf5")), "index file should be under explainer-index/"
+
+    with h5py.File(data_file, "r") as db:
+        assert pvc_index.INDEX_GROUP not in db
+        for key in db:
+            # Every key must look like a data dataset to the pre-index migrator.
+            assert "column_names" in db[key].attrs
+
+    # The migration glob is non-recursive, so the index directory is not scanned.
+    root_files = set(tmp_path.glob("*.hdf5"))
+    assert data_file in root_files
+    assert not any(path.is_dir() for path in root_files)
+    assert not any(path.name == "explainer-index" for path in root_files)

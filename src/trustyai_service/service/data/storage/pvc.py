@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -13,6 +14,7 @@ import h5py
 import numpy as np
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from types import TracebackType
 
 from trustyai_service.endpoints.consumer import (
@@ -52,6 +54,12 @@ from trustyai_service.service.utils import list_utils
 from .storage_interface import StorageInterface
 
 logger = logging.getLogger(__name__)
+# The index lives in a dedicated subdirectory so it is invisible to:
+# - the pre-index service images and migration code, which glob ``*.hdf5`` in the
+#   data directory and require every key to be a dataset with column_names;
+# - dataset discovery, which iterates entries of the data directory.
+INDEX_DIRECTORY_NAME = "explainer-index"
+
 COLUMN_NAMES_ATTRIBUTE = "column_names"
 COLUMN_ALIAS_ATTRIBUTE = "column_aliases"
 COLUMN_TYPES_ATTRIBUTE = "column_types"
@@ -159,6 +167,43 @@ class PVCStorage(StorageInterface):
         # (input rows, metadata rows) for which a rebuild already failed. A
         # metadata write invalidates the entry; a changed row count retries.
         self._rebuild_futile: dict[str, tuple[int, int]] = {}
+
+    def _index_path(self, input_dataset: str) -> str:
+        """Return the index file for an input dataset.
+
+        The index lives in ``<data directory>/explainer-index/`` so it cannot be
+        mistaken for inference data by older service images or by the PVC-to-DB
+        migrator, both of which glob ``*.hdf5`` in the data directory and require
+        every key to be a dataset with ``column_names``.
+        """
+        allocated = self.allocate_valid_dataset_name(input_dataset)
+        model_id = allocated.removesuffix(INPUT_SUFFIX)
+        if not model_id or "/" in model_id or "\\" in model_id or ".." in model_id:
+            msg = f"Invalid model id for index path: {model_id!r}"
+            raise ValueError(msg)
+        directory = Path(self.data_directory) / INDEX_DIRECTORY_NAME
+        directory.mkdir(parents=True, exist_ok=True)
+        return str(directory / f"{model_id}.hdf5")
+
+    @contextmanager
+    def _open_index(self, input_dataset: str, mode: str) -> Iterator[h5py.File]:
+        """Open the derived index file, which is separate from inference data."""
+        path = self._index_path(input_dataset)
+        if mode == "r" and not Path(path).exists():
+            raise MissingH5PYDataError(input_dataset)
+        with h5py.File(path, mode) as db:
+            yield db
+
+    def _remove_index(self, input_dataset: str) -> None:
+        """Remove the derived index file, ignoring a missing file."""
+        try:
+            Path(self._index_path(input_dataset)).unlink()
+        except FileNotFoundError:
+            return
+        except OSError:
+            logger.warning(
+                "Failed to remove explainer index for %s", input_dataset, exc_info=True
+            )
 
     def _get_filename(self, dataset_name: str) -> str:
         """Get the H5PY filename of a particular dataset.
@@ -444,11 +489,7 @@ class PVCStorage(StorageInterface):
         self._rebuild_futile.pop(input_dataset, None)
         try:
             async with self.get_lock(input_dataset):
-                if not self._dataset_file_exists(input_dataset):
-                    return
-                with H5PYContext(self, input_dataset, "a") as db:
-                    if pvc_index.INDEX_GROUP in db:
-                        del db[pvc_index.INDEX_GROUP]
+                self._remove_index(input_dataset)
         except Exception:
             logger.warning(
                 "Failed to invalidate explainer index for %s",
@@ -553,26 +594,26 @@ class PVCStorage(StorageInterface):
             msg = "metadata and input row counts are misaligned"
             raise ValueError(msg)
         async with self.get_lock(input_dataset):
-            with H5PYContext(self, input_dataset, "a") as db:
-                if allocated not in db:
+            with H5PYContext(self, input_dataset, "r") as data_db:
+                if allocated not in data_db:
                     logger.warning(
                         "Skipping index update for %s: input dataset is absent",
                         input_dataset,
                     )
                     return
-                if int(db[allocated].shape[0]) != expected_rows:
+                if int(data_db[allocated].shape[0]) != expected_rows:
                     # A concurrent or failed write left the dataset an unexpected
                     # size; leave the index lagging rather than recording wrong rows.
                     msg = "input row count changed during write"
                     raise ValueError(msg)
-                try:
-                    pvc_index.record(db, ids, start_row, organic)
-                except Exception:
-                    # A failed append may have written a prefix of the index. Drop
-                    # the group so the read path rebuilds instead of trusting it.
-                    if pvc_index.INDEX_GROUP in db:
-                        del db[pvc_index.INDEX_GROUP]
-                    raise
+            try:
+                with self._open_index(input_dataset, "a") as index_db:
+                    pvc_index.record(index_db, ids, start_row, organic)
+            except Exception:
+                # A failed append may have written a prefix of the index. Remove
+                # the file so the read path rebuilds instead of trusting it.
+                self._remove_index(input_dataset)
+                raise
 
     async def rebuild_explainer_index(self, model_id: str) -> pvc_index.IndexStats:
         """Rebuild the explainer index by scanning the model's stored data once.
@@ -605,12 +646,13 @@ class PVCStorage(StorageInterface):
         if not self._dataset_file_exists(input_dataset):
             raise MissingH5PYDataError(input_dataset)
         allocated = self.allocate_valid_dataset_name(input_dataset)
-        with H5PYContext(self, input_dataset, "a") as db:
-            rows = int(db[allocated].shape[0]) if allocated in db else 0
-            if len(ids) != rows:
-                msg = "metadata and input row counts are misaligned"
-                raise ValueError(msg)
-            return pvc_index.rebuild(db, ids, organic)
+        with H5PYContext(self, input_dataset, "r") as data_db:
+            rows = int(data_db[allocated].shape[0]) if allocated in data_db else 0
+        if len(ids) != rows:
+            msg = "metadata and input row counts are misaligned"
+            raise ValueError(msg)
+        with self._open_index(input_dataset, "a") as index_db:
+            return pvc_index.rebuild(index_db, ids, organic)
 
     async def explanation_rows(
         self,
@@ -681,55 +723,67 @@ class PVCStorage(StorageInterface):
         prediction_id: str,
         background_size: int,
     ) -> tuple[np.ndarray, np.ndarray, list[str]] | None:
-        """Read one explanation, preferring the write-capable open for sorting."""
+        """Read one explanation, preferring the write-capable index open for sorting.
+
+        The index is a separate file, so reading it never writes the inference
+        data file. That is what keeps the index invisible to older service and
+        migration code that requires every key in the data file to be a dataset.
+        """
         async with self.get_lock(input_dataset):
             if not self._dataset_file_exists(input_dataset):
                 return None
-            try:
-                with H5PYContext(self, input_dataset, "a") as db:
-                    return self._explanation_rows_locked(
-                        db,
-                        allocated,
-                        prediction_id,
-                        background_size,
-                    )
-            except OSError:
-                # Read-only mount: no lazy sort, fall back to a linear scan.
-                with H5PYContext(self, input_dataset, "r") as db:
-                    return self._explanation_rows_locked(
-                        db,
-                        allocated,
-                        prediction_id,
-                        background_size,
-                        read_only=True,
-                    )
+            with H5PYContext(self, input_dataset, "r") as data_db:
+                if allocated not in data_db:
+                    return None
+                dataset = data_db[allocated]
+                if dataset.dtype.kind == "V" or bool(
+                    dataset.attrs.get(BYTES_ATTRIBUTE, False)
+                ):
+                    # Serialized input data: the scan path deserializes it, and the
+                    # index must not serve raw gzip blobs as feature matrices.
+                    return None
+                rows = int(dataset.shape[0])
+                try:
+                    with self._open_index(input_dataset, "a") as index_db:
+                        return self._explanation_rows_locked(
+                            dataset,
+                            index_db,
+                            rows,
+                            prediction_id,
+                            background_size,
+                        )
+                except OSError:
+                    # Read-only index mount: scan the arrival-order ids instead of
+                    # refreshing the sorted view.
+                    with self._open_index(input_dataset, "r") as index_db:
+                        return self._explanation_rows_locked(
+                            dataset,
+                            index_db,
+                            rows,
+                            prediction_id,
+                            background_size,
+                            read_only=True,
+                        )
 
-    def _explanation_rows_locked(  # noqa: PLR0911
+    def _explanation_rows_locked(
         self,
-        db: h5py.File,
-        allocated: str,
+        dataset: h5py.Dataset,
+        index_db: h5py.File,
+        rows: int,
         prediction_id: str,
         background_size: int,
         *,
         read_only: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, list[str]] | None:
-        """Read one explanation's rows from an already-open file."""
-        if allocated not in db:
-            return None
-        dataset = db[allocated]
-        if dataset.dtype.kind == "V" or bool(dataset.attrs.get(BYTES_ATTRIBUTE, False)):
-            # Serialized input data: the scan path deserializes it. The index
-            # path must not serve raw gzip blobs as feature matrices.
-            return None
-        rows = int(dataset.shape[0])
-        stats = pvc_index.read_stats(db)
+        """Read one explanation's rows from an open data file and index file."""
+        stats = pvc_index.read_stats(index_db)
         if stats.indexed_rows != rows:
             raise _IndexUnusableError(rows, stats.indexed_rows, writable=not read_only)
         try:
             if read_only:
-                target_row = pvc_index.scan_lookup(db, prediction_id)
+                target_row = pvc_index.scan_lookup(index_db, prediction_id)
             else:
-                matches = pvc_index.lookup_all(db, prediction_id)
+                matches = pvc_index.lookup_all(index_db, prediction_id)
                 if len(matches) > 1:
                     # Ambiguous id: let the authoritative scan path raise the
                     # typed data error instead of serving an arbitrary row.
@@ -737,7 +791,9 @@ class PVCStorage(StorageInterface):
                 target_row = matches[0] if matches else None
             if target_row is None:
                 return None
-            background_rows = pvc_index.organic_tail(db, target_row, background_size)
+            background_rows = pvc_index.organic_tail(
+                index_db, target_row, background_size
+            )
         except (UnicodeDecodeError, IndexError, KeyError, ValueError) as exc:
             raise _IndexUnusableError(
                 rows, stats.indexed_rows, writable=not read_only
@@ -762,8 +818,8 @@ class PVCStorage(StorageInterface):
         elif COLUMN_NAMES_ATTRIBUTE in attrs:
             names = attrs[COLUMN_NAMES_ATTRIBUTE]
         else:
-            # Aliases missing on both keys: the scanning path raises its typed
-            # data error; fall back to it instead of crashing here.
+            # Let the authoritative scan path raise its typed data error rather
+            # than leaking a KeyError from a damaged dataset.
             return None
         return instance, background, [_decode_text(name) for name in names]
 
@@ -816,14 +872,13 @@ class PVCStorage(StorageInterface):
                     with H5PYContext(self, allocated_dataset_name, "a") as db:
                         if allocated_dataset_name in db:
                             del db[allocated_dataset_name]
-                        if is_input and pvc_index.INDEX_GROUP in db:
-                            del db[pvc_index.INDEX_GROUP]
                         if allocated_dataset_name in self.locks:
                             del self.locks[allocated_dataset_name]
                 except MissingH5PYDataError:
                     pass
         if is_input:
             self._rebuild_futile.pop(allocated_dataset_name, None)
+            self._remove_index(allocated_dataset_name)
         elif is_metadata:
             await self._invalidate_index(
                 allocated_dataset_name[: -len(METADATA_SUFFIX)] + INPUT_SUFFIX
