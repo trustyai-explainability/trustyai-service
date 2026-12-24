@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import asyncio
+from pathlib import Path
 
+import h5py
 import numpy as np
 import pytest
 
@@ -14,9 +16,6 @@ from trustyai_service.service.constants import (
 )
 from trustyai_service.service.data.storage import pvc_index
 from trustyai_service.service.data.storage.pvc import H5PYContext, PVCStorage
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 MODEL = "indexed-model"
 FEATURES = ["feature-0", "feature-1"]
@@ -348,25 +347,32 @@ async def test_read_only_mount_degrades_instead_of_crashing(
     storage = _storage(tmp_path)
     ids = await _write_model(storage)
     await storage.rebuild_explainer_index(MODEL)
-    # Stale the index without the ingest hook: a raw write grows the dataset.
-    await storage.write_data(
-        f"{MODEL}{INPUT_SUFFIX}", np.zeros((1, len(FEATURES))), FEATURES
-    )
-    await storage.write_data(
-        f"{MODEL}{METADATA_SUFFIX}",
-        [["late-id", "2026-01-01T00:09:00", False, ""]],
-        METADATA_COLUMNS,
-    )
+    # Stale the index without the ingest hook: append a data row directly so
+    # the index file keeps its old row count.
+    allocated = storage.allocate_valid_dataset_name(f"{MODEL}{INPUT_SUFFIX}")
+    with H5PYContext(storage, f"{MODEL}{INPUT_SUFFIX}", "a") as db:
+        dataset = db[allocated]
+        dataset.resize(dataset.shape[0] + 1, axis=0)
+        dataset[-1] = np.zeros(len(FEATURES))
 
     monkeypatch.setattr(
         "trustyai_service.service.data.storage.pvc.H5PYContext", _ReadOnlyContext
     )
+    original_open_index = storage._open_index
 
-    # The stale index on a read-only mount cannot serve rows or background.
-    assert await storage.lookup_row(MODEL, ids[0]) is None
+    def read_only_index(input_dataset: str, mode: str) -> object:
+        if mode == "a":
+            msg = "read-only mount"
+            raise OSError(msg)
+        return original_open_index(input_dataset, "r")
+
+    monkeypatch.setattr(storage, "_open_index", read_only_index)
+
+    # In-range ids remain readable; the stale background cannot be served.
+    assert await storage.lookup_row(MODEL, ids[0]) == 0
     with pytest.raises(OSError, match="read-only mount"):
         await storage.organic_tail(MODEL, exclude_row=None, count=2)
-    assert await storage.data_version(MODEL) == 0
+    assert await storage.data_version(MODEL) > 0
 
 
 @pytest.mark.asyncio
@@ -394,9 +400,7 @@ async def test_corrupt_index_ids_trigger_full_rebuild(tmp_path: Path) -> None:
     storage = _storage(tmp_path)
     ids = await _write_model(storage)
     await storage.rebuild_explainer_index(MODEL)
-    from trustyai_service.service.data.storage.pvc import H5PYContext  # noqa: PLC0415
-
-    with H5PYContext(storage, f"{MODEL}{INPUT_SUFFIX}", "a") as db:
+    with storage._open_index(f"{MODEL}{INPUT_SUFFIX}", "a") as db:
         ds = db[f"{pvc_index.INDEX_GROUP}/{pvc_index._IDS}"]
         ds[0] = b"\xff\xfe\xfd-not-utf8"
 
@@ -463,12 +467,10 @@ async def test_backfill_isolates_a_failing_model(
 @pytest.mark.asyncio
 async def test_index_missing_format_version_rebuilds(tmp_path: Path) -> None:
     """An index without a format marker is treated as absent and rebuilt."""
-    from trustyai_service.service.data.storage.pvc import H5PYContext  # noqa: PLC0415
-
     storage = _storage(tmp_path)
     ids = await _write_model(storage)
     await storage.rebuild_explainer_index(MODEL)
-    with H5PYContext(storage, f"{MODEL}{INPUT_SUFFIX}", "a") as db:
+    with storage._open_index(f"{MODEL}{INPUT_SUFFIX}", "a") as db:
         del db[pvc_index.INDEX_GROUP].attrs["format_version"]
 
     assert await storage.lookup_row(MODEL, ids[0]) == 0
@@ -532,7 +534,7 @@ async def test_corrupt_index_row_values_trigger_rebuild_not_wrong_rows(
     storage = _storage(tmp_path)
     ids = await _write_model(storage)
     await storage.rebuild_explainer_index(MODEL)
-    with H5PYContext(storage, f"{MODEL}{INPUT_SUFFIX}", "a") as db:
+    with storage._open_index(f"{MODEL}{INPUT_SUFFIX}", "a") as db:
         ds = db[f"{pvc_index.INDEX_GROUP}/{pvc_index._ROWS}"]
         for position in range(ds.shape[0]):
             ds[position] = -(position + 1)
@@ -596,7 +598,7 @@ async def test_committed_row_count_ignores_uncommitted_id_tail(
     )
     assert await storage.lookup_row(MODEL, "id-0") == 0
 
-    with H5PYContext(storage, f"{MODEL}{INPUT_SUFFIX}", "a") as db:
+    with storage._open_index(f"{MODEL}{INPUT_SUFFIX}", "a") as db:
         group = db[pvc_index.INDEX_GROUP]
         group["ids"].resize(5, axis=0)  # type: ignore[index]
         group["ids"][4] = b"ghost"  # type: ignore[index]
@@ -661,7 +663,36 @@ async def test_invalid_metadata_id_makes_index_unusable(tmp_path: Path) -> None:
             (f"{MODEL}{METADATA_SUFFIX}", metadata, METADATA_COLUMNS),
         ]
     )
-
     with pytest.raises(ValueError, match="invalid prediction ID"):
         await storage.rebuild_explainer_index(MODEL)
     assert await storage.lookup_row(MODEL, "ok") is None
+
+
+def test_index_lives_outside_the_data_file(tmp_path: Path) -> None:
+    """The index must not share a file with inference data.
+
+    Older service and migration code iterates every key of the data file and
+    requires a ``column_names`` attribute. A group in that file makes the PVC to
+    DB migration fail, which would break an upgrade from the previous release.
+    """
+    storage = _storage(tmp_path)
+    asyncio.run(_write_model(storage))
+    asyncio.run(storage.rebuild_explainer_index(MODEL))
+
+    data_file = Path(storage._get_filename(f"{MODEL}{INPUT_SUFFIX}"))
+    index_dir = tmp_path / "explainer-index"
+    assert data_file.is_file()
+    assert index_dir.is_dir()
+    assert list(index_dir.glob("*.hdf5")), "index file should be under explainer-index/"
+
+    with h5py.File(data_file, "r") as db:
+        assert pvc_index.INDEX_GROUP not in db
+        for key in db:
+            # Every key must look like a data dataset to the pre-index migrator.
+            assert "column_names" in db[key].attrs
+
+    # The migration glob is non-recursive, so the index directory is not scanned.
+    root_files = set(tmp_path.glob("*.hdf5"))
+    assert data_file in root_files
+    assert not any(path.is_dir() for path in root_files)
+    assert not any(path.name == "explainer-index" for path in root_files)
