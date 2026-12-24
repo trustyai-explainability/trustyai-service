@@ -696,3 +696,18 @@ def test_index_lives_outside_the_data_file(tmp_path: Path) -> None:
     assert data_file in root_files
     assert not any(path.is_dir() for path in root_files)
     assert not any(path.name == "explainer-index" for path in root_files)
+
+
+def test_index_directory_is_not_listed_as_a_dataset(tmp_path: Path) -> None:
+    """A directory is never a dataset, even if its name contains the data file."""
+    storage = PVCStorage(data_directory=str(tmp_path), data_file="index")
+    asyncio.run(
+        storage.write_data(
+            f"{MODEL}{INPUT_SUFFIX}",
+            np.arange(4, dtype=np.float64).reshape(2, 2),
+            FEATURES,
+        )
+    )
+    (tmp_path / "explainer-index").mkdir(exist_ok=True)
+
+    assert asyncio.run(storage.list_all_datasets()) == [f"{MODEL}{INPUT_SUFFIX}"]
