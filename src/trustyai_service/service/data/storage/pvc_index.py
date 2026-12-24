@@ -4,7 +4,9 @@ The index is *derived state*. Two invariants make it safe:
 
 1. **The index may lag the data, never lead it.** A committed-row attribute is
    written only after the ID payload, and every read compares it with the input
-   dataset row count, so a crash mid-ingest cannot produce a wrong answer.
+   dataset row count. A disagreement falls back to the authoritative scan (and
+   may trigger one bounded rebuild), so a crash mid-ingest cannot produce a
+   wrong answer.
 2. **Lookup is only valid against a sorted view.** Ingest appends to the index in
    arrival order (O(batch)); the sorted view is rebuilt lazily on the first lookup
    after a write, so a burst of batches costs one sort, not one per batch.
@@ -16,7 +18,7 @@ Layout inside the HDF5 file that already holds the model's input dataset::
     /__explainer_index__/organic       organic row indices, ascending
     /__explainer_index__/sorted_ids    ids sorted, used for binary search
     /__explainer_index__/sorted_rows   row index per sorted entry
-    /__explainer_index__/.attrs        version: int, committed_rows: int, dirty: bool
+    /__explainer_index__/.attrs        committed_rows: int, dirty: bool
 """
 
 from __future__ import annotations
@@ -36,7 +38,6 @@ _ROWS = "rows"
 _ORGANIC = "organic"
 _SORTED_IDS = "sorted_ids"
 _SORTED_ROWS = "sorted_rows"
-VERSION_ATTR = "version"
 COMMITTED_ATTR = "committed_rows"
 DIRTY_ATTR = "dirty"
 FORMAT_VERSION_ATTR = "format_version"
@@ -50,12 +51,9 @@ _REQUIRED = (
 
 @dataclass(frozen=True)
 class IndexStats:
-    """Observable index state, used for health checks and metrics."""
+    """Committed index row count."""
 
     indexed_rows: int
-    organic_rows: int
-    version: int
-    dirty: bool
 
 
 def _decode(value: object) -> str:
@@ -72,26 +70,23 @@ def index_exists(db: h5py.File) -> bool:
 
 
 def read_stats(db: h5py.File) -> IndexStats:
-    """Return index sizes and version, or zeros when the index is absent."""
+    """Return the committed index row count, or zero when it is unusable."""
     if not index_exists(db):
-        return IndexStats(indexed_rows=0, organic_rows=0, version=0, dirty=False)
+        return IndexStats(indexed_rows=0)
     group = db[INDEX_GROUP]
     committed = group.attrs.get(COMMITTED_ATTR, 0)
     if isinstance(committed, bool) or not isinstance(committed, (int, np.integer)):
-        committed = 0
+        return IndexStats(indexed_rows=0)
     committed = int(committed)
+    if committed < 0:
+        return IndexStats(indexed_rows=0)
     id_lengths = [int(db[f"{INDEX_GROUP}/{name}"].shape[0]) for name in (_IDS, _ROWS)]
     organic_length = int(db[f"{INDEX_GROUP}/{_ORGANIC}"].shape[0])
-    if committed < 0 or any(length < committed for length in id_lengths):
-        committed = 0
+    if any(length < committed for length in id_lengths):
+        return IndexStats(indexed_rows=0)
     if organic_length > committed:
-        committed = 0
-    return IndexStats(
-        indexed_rows=committed,
-        organic_rows=organic_length,
-        version=int(group.attrs.get(VERSION_ATTR, 0)),
-        dirty=bool(group.attrs.get(DIRTY_ATTR, False)),
-    )
+        return IndexStats(indexed_rows=0)
+    return IndexStats(indexed_rows=committed)
 
 
 def _vlen_bytes() -> np.dtype:
@@ -104,10 +99,8 @@ def _create(
     ids: Sequence[str],
     rows: Sequence[int],
     organic: Sequence[int],
-    *,
-    version: int = 0,
 ) -> None:
-    """Create an empty index preloaded with the given entries."""
+    """Create an index preloaded with the given entries."""
     if INDEX_GROUP in db:
         del db[INDEX_GROUP]
     group = db.create_group(INDEX_GROUP)
@@ -127,7 +120,6 @@ def _create(
         maxshape=(None,),
         chunks=True,
     )
-    group.attrs[VERSION_ATTR] = version
     group.attrs[COMMITTED_ATTR] = len(ids)
     group.attrs[FORMAT_VERSION_ATTR] = _FORMAT_VERSION
     group.attrs[DIRTY_ATTR] = True
@@ -161,20 +153,11 @@ def rebuild(db: h5py.File, ids: Sequence[str], organic: Sequence[int]) -> IndexS
         IndexStats: the rebuilt index state.
 
     """
-    previous_version = (
-        int(db[INDEX_GROUP].attrs.get(VERSION_ATTR, 0)) if INDEX_GROUP in db else 0
-    )
     for value in organic:
         if value < 0 or value >= len(ids):
             msg = "explainer index organic row value out of bounds"
             raise ValueError(msg)
-    _create(
-        db,
-        ids,
-        list(range(len(ids))),
-        organic,
-        version=previous_version + 1,
-    )
+    _create(db, ids, list(range(len(ids))), organic)
     _refresh_sorted(db)
     return read_stats(db)
 
@@ -201,11 +184,8 @@ def record(
     """
     if not ids:
         return read_stats(db)
-    previous_version = (
-        int(db[INDEX_GROUP].attrs.get(VERSION_ATTR, 0)) if INDEX_GROUP in db else 0
-    )
     if not index_exists(db):
-        _create(db, [], [], [], version=previous_version)
+        _create(db, [], [], [])
     group = db[INDEX_GROUP]
     committed = read_stats(db).indexed_rows
     lengths = {name: int(group[name].shape[0]) for name in (_IDS, _ROWS, _ORGANIC)}
@@ -215,6 +195,7 @@ def record(
     if lengths[_ORGANIC] > committed:
         msg = "explainer index organic tail exceeds its committed row count"
         raise ValueError(msg)
+    # Drop uncommitted tails left by a crash before appending the next batch.
     for name in (_IDS, _ROWS, _ORGANIC):
         if lengths[name] > committed:
             group[name].resize(committed, axis=0)
@@ -227,7 +208,6 @@ def record(
     _append(group, _IDS, [value.encode() for value in ids], _vlen_bytes())
     # Commit point: this attribute is written only after the ID payload.
     group.attrs[COMMITTED_ATTR] = committed + len(ids)
-    group.attrs[VERSION_ATTR] = previous_version + 1
     return read_stats(db)
 
 
@@ -267,7 +247,7 @@ def _refresh_sorted(db: h5py.File) -> None:
         maxshape=(None,),
         chunks=True,
     )
-    # Only declare the view clean when it provably covers every arrival-order id;
+    # Only declare the view clean when it provably covers every committed id;
     # a partial refresh must leave the index dirty so readers rebuild it.
     group.attrs[DIRTY_ATTR] = int(group[_SORTED_IDS].shape[0]) != committed
 
@@ -285,10 +265,14 @@ def ensure_sorted(db: h5py.File) -> None:
         _refresh_sorted(db)
 
 
-def lookup(db: h5py.File, prediction_id: str) -> int | None:
-    """Return the row index for a prediction id, or None when absent/ambiguous."""
+def lookup_all(db: h5py.File, prediction_id: str) -> list[int]:
+    """Return every row whose id equals ``prediction_id``.
+
+    Empty when absent, more than one when ambiguous — callers fall back to
+    the authoritative scan path in both cases they cannot distinguish.
+    """
     if not index_exists(db):
-        return None
+        return []
     ensure_sorted(db)
     ids = db[f"{INDEX_GROUP}/{_SORTED_IDS}"]
     rows = db[f"{INDEX_GROUP}/{_SORTED_ROWS}"]
@@ -307,9 +291,7 @@ def lookup(db: h5py.File, prediction_id: str) -> int | None:
             low = middle + 1
         else:
             high = middle
-    if low - left != 1:
-        return None
-    return int(rows[left])
+    return [int(rows[position]) for position in range(left, low)]
 
 
 def scan_lookup(db: h5py.File, prediction_id: str) -> int | None:
@@ -320,25 +302,27 @@ def scan_lookup(db: h5py.File, prediction_id: str) -> int | None:
     """
     if not index_exists(db):
         return None
+    committed = read_stats(db).indexed_rows
     ids = db[f"{INDEX_GROUP}/{_IDS}"]
     rows = db[f"{INDEX_GROUP}/{_ROWS}"]
-    for position in range(int(ids.shape[0])):
-        try:
-            decoded = _decode(ids[position])
-        except (UnicodeDecodeError, ValueError):
-            # A corrupt id means the index cannot serve this read; the caller
-            # falls back to scanning the raw metadata instead.
-            return None
+    found = None
+    matches = 0
+    for position in range(committed):
+        decoded = _decode(ids[position])
         if decoded == prediction_id:
-            return int(rows[position])
-    return None
+            found = position
+            matches += 1
+            if matches > 1:
+                # Ambiguous id: let the authoritative scan path raise the typed
+                # data error instead of picking an arbitrary row.
+                return None
+    return int(rows[found]) if matches == 1 else None
 
 
 def organic_tail(db: h5py.File, exclude_row: int | None, count: int) -> list[int]:
     """Return the newest `count` organic rows in ascending row order.
 
-    Ascending order matches what the scan path returns, so a shadow comparison can
-    be exact rather than set-based.
+    Ascending order matches what the scan path returns.
     """
     if not index_exists(db) or count < 1:
         return []
@@ -347,6 +331,8 @@ def organic_tail(db: h5py.File, exclude_row: int | None, count: int) -> list[int
     if total == 0:
         return []
     committed = read_stats(db).indexed_rows
+    # Organic rows are ascending, so find the committed prefix with a binary
+    # search and read one tail window rather than the whole dataset.
     low, high = 0, total
     while low < high:
         middle = (low + high) // 2
