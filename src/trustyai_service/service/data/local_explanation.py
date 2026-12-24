@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -18,6 +19,7 @@ from trustyai_service.service.constants import (
 )
 from trustyai_service.service.data.storage import get_global_storage_interface
 from trustyai_service.service.data.synthetic_tags import is_synthetic_tag
+from trustyai_service.service.explainers.local import metrics
 from trustyai_service.service.explainers.local.error_mapping import (
     LocalDataError,
     LocalDataNotFoundError,
@@ -387,42 +389,59 @@ async def load_local_explanation_data(
     )
     normalized_prediction_id = _decode_id_value(prediction_id)
     mode = feature_flags.EXPLAINER_INDEX_MODE
+    started = time.monotonic()
 
-    if mode != "scan":
-        try:
-            indexed = await _load_from_index(
-                storage, model_id, normalized_prediction_id, max_background_rows
-            )
-        except OSError as exc:
-            # A stale index on a read-only mount cannot be rebuilt. Fall back to
-            # the scanning path instead of failing an otherwise serviceable read.
-            logger.warning(
-                "explainer index read failed for model=%s; scanning instead",
-                model_id,
-                exc_info=exc,
-            )
-            indexed = None
-        if indexed is not None:
-            if mode == "shadow":
-                try:
-                    scanned = await _load_by_scanning(
-                        storage, model_id, normalized_prediction_id, max_background_rows
-                    )
-                except (LocalDataError, OSError) as exc:
-                    # Shadow comparison must not turn a valid indexed result into a
-                    # failed request.
-                    logger.warning(
-                        "shadow scan failed for model=%s; serving the indexed result",
-                        model_id,
-                        exc_info=exc,
-                    )
-                else:
-                    _compare_index_and_scan(indexed=indexed, scanned=scanned)
-            return indexed
+    try:
+        if mode != "scan":
+            try:
+                indexed = await _load_from_index(
+                    storage, model_id, normalized_prediction_id, max_background_rows
+                )
+            except OSError as exc:
+                # A stale index on a read-only mount cannot be rebuilt. Fall back to
+                # the scanning path instead of failing an otherwise serviceable read.
+                logger.warning(
+                    "explainer index read failed for model=%s; scanning instead",
+                    model_id,
+                    exc_info=exc,
+                )
+                indexed = None
+            if indexed is not None:
+                if mode != "shadow":
+                    # In shadow mode the scan below records the cost of the
+                    # shadow read; in pure index mode a zero records the hit.
+                    metrics.record_index_hit()
+                if mode == "shadow":
+                    observed_rows: list[int] = []
+                    try:
+                        scanned = await _load_by_scanning(
+                            storage,
+                            model_id,
+                            normalized_prediction_id,
+                            max_background_rows,
+                            observed_rows=observed_rows,
+                        )
+                    except (LocalDataError, OSError) as exc:
+                        # Shadow comparison must not turn a valid indexed result into a
+                        # failed request.
+                        logger.warning(
+                            "shadow scan failed for model=%s; serving the indexed result",
+                            model_id,
+                            exc_info=exc,
+                        )
+                    else:
+                        _compare_index_and_scan(indexed=indexed, scanned=scanned)
+                    finally:
+                        # Exactly one observation per request: the scan's own
+                        # record is suppressed while it reports into the list.
+                        metrics.record_scan(observed_rows[0] if observed_rows else 0)
+                return indexed
 
-    return await _load_by_scanning(
-        storage, model_id, normalized_prediction_id, max_background_rows
-    )
+        return await _load_by_scanning(
+            storage, model_id, normalized_prediction_id, max_background_rows
+        )
+    finally:
+        metrics.record_storage_seconds(time.monotonic() - started)
 
 
 async def _load_from_index(
@@ -491,6 +510,7 @@ def _compare_index_and_scan(
         or not np.array_equal(indexed.background, scanned.background)
     )
     if mismatch:
+        metrics.record_index_mismatch()
         logger.error(
             "explainer index and scan disagree",
             extra={
@@ -506,8 +526,14 @@ async def _load_by_scanning(
     model_id: str,
     prediction_id: str,
     max_background_rows: int,
+    *,
+    observed_rows: list[int] | None = None,
 ) -> LocalExplanationData:
-    """Load an explanation by scanning stored metadata and rows."""
+    """Load an explanation by scanning stored metadata and rows.
+
+    When ``observed_rows`` is supplied, the row count is appended there instead
+    of being recorded, so a caller can emit exactly one observation.
+    """
     input_dataset = model_id + INPUT_SUFFIX
     metadata_dataset = model_id + METADATA_SUFFIX
 
@@ -524,6 +550,10 @@ async def _load_by_scanning(
         prediction_id=prediction_id,
     )
 
+    if observed_rows is not None:
+        observed_rows.append(input_rows)
+    else:
+        metrics.record_scan(input_rows)
     background = await _load_background(
         storage,
         _BackgroundSpec(
