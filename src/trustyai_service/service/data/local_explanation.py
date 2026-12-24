@@ -15,7 +15,11 @@ from trustyai_service.service.constants import (
     METADATA_ID_COL,
     METADATA_SUFFIX,
     METADATA_TAGS_COL,
-    METADATA_TIMESTAMP_COL,
+)
+from trustyai_service.service.data.metadata.row_validation import (
+    MetadataRowError,
+    decode_metadata_id,
+    validate_metadata_row,
 )
 from trustyai_service.service.data.storage import get_global_storage_interface
 from trustyai_service.service.data.synthetic_tags import is_synthetic_tag
@@ -73,37 +77,19 @@ def _decode_id_value(value: object) -> str:
 
 
 def _decode_metadata_id(value: object) -> str:
-    """Decode and validate one stored metadata prediction ID."""
-    if isinstance(value, np.ndarray) and value.ndim == 0:
-        value = value.item()
-    if value is None:
-        msg = "Stored metadata contains an invalid prediction ID"
-        raise LocalDataError(msg)
-    if isinstance(value, (float, np.floating)) and not np.isfinite(value):
-        msg = "Stored metadata contains an invalid prediction ID"
-        raise LocalDataError(msg)
-
-    decoded = _decode_id_value(value)
-    if not decoded.strip():
-        msg = "Stored metadata contains an invalid prediction ID"
-        raise LocalDataError(msg)
-    return decoded
+    """Decode one stored metadata prediction ID with the shared contract."""
+    try:
+        return decode_metadata_id(value)
+    except MetadataRowError as exc:
+        raise LocalDataError(str(exc)) from exc
 
 
 def _validate_metadata_row(row: np.ndarray) -> None:
     """Require the shared metadata columns before interpreting a row."""
-    if row.shape[0] <= METADATA_TIMESTAMP_COL:
-        msg = "Stored metadata is missing required columns"
-        raise LocalDataError(msg)
-
-
-def _is_synthetic(value: object) -> bool:
-    """Return whether a metadata tag cell carries a synthetic-row tag."""
-
-
-def _is_synthetic(value: object) -> bool:
-    """Return whether a metadata tag cell carries a synthetic-row tag."""
-    return is_synthetic_tag(value)
+    try:
+        validate_metadata_row(row)
+    except MetadataRowError as exc:
+        raise LocalDataError(str(exc)) from exc
 
 
 def _normalize_matrix(
@@ -254,7 +240,7 @@ async def _read_background_chunk(
         _validate_metadata_row(row)
         absolute_index = offset + row_offset
         tags = row[METADATA_TAGS_COL] if row.shape[0] > METADATA_TAGS_COL else []
-        if absolute_index == spec.target_index or _is_synthetic(tags):
+        if absolute_index == spec.target_index or is_synthetic_tag(tags):
             continue
         selected_indices.append(row_offset)
         if len(selected_indices) >= remaining:
@@ -405,36 +391,10 @@ async def load_local_explanation_data(
                     model_id,
                     exc_info=exc,
                 )
+                metrics.record_index_fallback("unusable")
                 indexed = None
             if indexed is not None:
-                if mode != "shadow":
-                    # In shadow mode the scan below records the cost of the
-                    # shadow read; in pure index mode a zero records the hit.
-                    metrics.record_index_hit()
-                if mode == "shadow":
-                    observed_rows: list[int] = []
-                    try:
-                        scanned = await _load_by_scanning(
-                            storage,
-                            model_id,
-                            normalized_prediction_id,
-                            max_background_rows,
-                            observed_rows=observed_rows,
-                        )
-                    except (LocalDataError, OSError) as exc:
-                        # Shadow comparison must not turn a valid indexed result into a
-                        # failed request.
-                        logger.warning(
-                            "shadow scan failed for model=%s; serving the indexed result",
-                            model_id,
-                            exc_info=exc,
-                        )
-                    else:
-                        _compare_index_and_scan(indexed=indexed, scanned=scanned)
-                    finally:
-                        # Exactly one observation per request: the scan's own
-                        # record is suppressed while it reports into the list.
-                        metrics.record_scan(observed_rows[0] if observed_rows else 0)
+                metrics.record_scan(0)
                 return indexed
 
         return await _load_by_scanning(
@@ -457,16 +417,20 @@ async def _load_from_index(
     """
     explanation_rows = getattr(storage, "explanation_rows", None)
     if not callable(explanation_rows):
-        # Duck-typed test doubles and older third-party backends may predate
-        # the capability; treat them as scan-only rather than raising.
+        # Duck-typed test doubles and older third-party backends may predate the
+        # capability; treat them as scan-only rather than raising AttributeError.
+        metrics.record_index_fallback("unsupported")
         return None
     try:
         rows = await explanation_rows(model_id, prediction_id, max_background_rows)
     except NotImplementedError:
+        metrics.record_index_fallback("unsupported")
         return None
     if rows is None:
-        # A lagging index can miss an ID that the scan path still resolves. Let
-        # the caller scan rather than turning an index miss into a 404.
+        # A genuine ID miss or a semantic fallthrough (serialized rows, no
+        # organic background, ambiguous aliases). Let the caller scan rather
+        # than turning an index miss into a 404. Stale/corrupt indexes raise
+        # OSError instead, so they are counted as unusable fallbacks.
         return None
     instance, background, feature_names = rows
     feature_names = [str(name) for name in feature_names]
@@ -496,44 +460,13 @@ async def _load_from_index(
     )
 
 
-def _compare_index_and_scan(
-    *, indexed: LocalExplanationData, scanned: LocalExplanationData
-) -> None:
-    """Log a mismatch between the indexed and scanned views of one request.
-
-    Shadow mode serves the indexed result either way: the comparison proves the
-    index before it is trusted, it does not gate the request.
-    """
-    mismatch = (
-        indexed.feature_names != scanned.feature_names
-        or not np.array_equal(indexed.instance, scanned.instance)
-        or not np.array_equal(indexed.background, scanned.background)
-    )
-    if mismatch:
-        metrics.record_index_mismatch()
-        logger.error(
-            "explainer index and scan disagree",
-            extra={
-                "model_name": indexed.model_id,
-                "indexed_rows": int(indexed.background.shape[0]),
-                "scanned_rows": int(scanned.background.shape[0]),
-            },
-        )
-
-
 async def _load_by_scanning(
     storage: StorageInterface,
     model_id: str,
     prediction_id: str,
     max_background_rows: int,
-    *,
-    observed_rows: list[int] | None = None,
 ) -> LocalExplanationData:
-    """Load an explanation by scanning stored metadata and rows.
-
-    When ``observed_rows`` is supplied, the row count is appended there instead
-    of being recorded, so a caller can emit exactly one observation.
-    """
+    """Load an explanation by scanning stored metadata and rows."""
     input_dataset = model_id + INPUT_SUFFIX
     metadata_dataset = model_id + METADATA_SUFFIX
 
@@ -550,10 +483,7 @@ async def _load_by_scanning(
         prediction_id=prediction_id,
     )
 
-    if observed_rows is not None:
-        observed_rows.append(input_rows)
-    else:
-        metrics.record_scan(input_rows)
+    metrics.record_scan(input_rows)
     background = await _load_background(
         storage,
         _BackgroundSpec(

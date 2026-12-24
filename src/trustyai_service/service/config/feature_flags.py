@@ -37,16 +37,17 @@ def _flag(name: str, *, default: bool) -> bool:
 
 
 EXPLAINER_INDEX_ENV = "TRUSTYAI_EXPLAINER_INDEX"
-EXPLAINER_INDEX_MODES = ("scan", "shadow", "index")
-_DEFAULT_INDEX_MODE = "scan"
+EXPLAINER_INDEX_MODES = ("scan", "index")
+_DEFAULT_INDEX_MODE = "index"
 
 
 def _index_mode() -> str:
-    """Read the explainer read-path mode: ``scan``, ``shadow`` or ``index``.
+    """Read the explainer read-path mode: ``scan`` or ``index``.
 
-    ``scan`` reads storage the pre-index way, ``shadow`` reads the index and also
-    runs the scan to compare, ``index`` trusts the index. Unknown values fall back
-    to ``scan`` with a warning rather than failing the service at import time.
+    ``scan`` reads storage the pre-index way, ``index`` serves from the
+    index with the scan as an internal fallback. An unset variable uses the
+    product default. A removed (``shadow``) or misspelled value fails safe to
+    ``scan`` rather than silently enabling a mode the operator did not choose.
     """
     env = os.getenv(EXPLAINER_INDEX_ENV)
     if env is None:
@@ -54,13 +55,18 @@ def _index_mode() -> str:
     normalized = env.strip().lower()
     if normalized in EXPLAINER_INDEX_MODES:
         return normalized
-    logger.warning(
-        "Ignoring unrecognized value %r for %s; using %s",
-        env,
-        EXPLAINER_INDEX_ENV,
-        _DEFAULT_INDEX_MODE,
-    )
-    return _DEFAULT_INDEX_MODE
+    if normalized == "shadow":
+        logger.warning(
+            "%s=shadow is no longer supported; using scan",
+            EXPLAINER_INDEX_ENV,
+        )
+    else:
+        logger.warning(
+            "Ignoring unrecognized value %r for %s; using scan",
+            env,
+            EXPLAINER_INDEX_ENV,
+        )
+    return "scan"
 
 
 # Read-path mode is evaluated once at import, like the endpoint flags.

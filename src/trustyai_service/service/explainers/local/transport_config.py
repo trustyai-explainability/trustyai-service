@@ -347,12 +347,12 @@ def resolve_outbound_addresses(
     return (host,)
 
 
-def _read_transport_config(*, require_allowlist: bool) -> HttpTransportConfig:
-    """Read deployment settings at execution creation."""
+def get_transport_config() -> HttpTransportConfig:
+    """Read deployed-model transport settings at execution creation."""
     allowlist = normalize_host_allowlist(
         os.getenv("TRUSTYAI_EXPLAINER_ALLOWED_HOSTS", "")
     )
-    if require_allowlist and not allowlist:
+    if not allowlist:
         _configuration_error("Outbound model host allowlist is required")
     private_allowlist = normalize_host_allowlist(
         os.getenv("TRUSTYAI_EXPLAINER_ALLOWED_PRIVATE_HOSTS", "")
@@ -401,8 +401,3 @@ def _read_transport_config(*, require_allowlist: bool) -> HttpTransportConfig:
         follow_redirects=False,
         trust_env=False,
     )
-
-
-def get_transport_config() -> HttpTransportConfig:
-    """Read deployed-model transport settings at execution creation."""
-    return _read_transport_config(require_allowlist=True)
