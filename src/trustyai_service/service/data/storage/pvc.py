@@ -270,7 +270,7 @@ class PVCStorage(StorageInterface):
         return [
             entry.name.replace(f"_{self.data_file}", "")
             for entry in Path(self.data_directory).iterdir()
-            if self.data_file in entry.name
+            if self.data_file in entry.name and entry.is_file()
         ]
 
     async def list_all_datasets(self) -> list[str]:
