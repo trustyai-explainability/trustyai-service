@@ -104,7 +104,7 @@ jobs:
           body-includes: PR image build and manifest generation completed successfully
 
       - name: Post success comment
-        uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9 # v5.0.0
+        uses: peter-evans/create-or-update-comment@ee1792e7f5fa94c6de14b15cce9615664734c35d # v5.0.1
         env:
           IMAGE: quay.io/trustyai/trustyai-service-python-ci
           TAG: ${{ steps.meta.outputs.pr-sha }}
